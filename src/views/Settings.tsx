@@ -162,12 +162,12 @@ export function Settings() {
   const { tools: sortedTools, refreshTools, refreshManagedSkills, openHelp, appUpdate, refreshAppUpdate } = useApp();
   // Set by flipping a switch, so the card doesn't jump away from the cursor.
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
-  const tools = useMemo(
-    () => heldOrder
-      ? [...sortedTools].sort((a, b) => heldOrder.indexOf(a.key) - heldOrder.indexOf(b.key))
-      : sortedTools,
-    [sortedTools, heldOrder]
-  );
+  const tools = useMemo(() => {
+    if (!heldOrder) return sortedTools;
+    // `>>> 0` puts an agent added since (-1) last.
+    const place = (key: string) => heldOrder.indexOf(key) >>> 0;
+    return [...sortedTools].sort((a, b) => place(a.key) - place(b.key));
+  }, [sortedTools, heldOrder]);
   const [togglingTools, setTogglingTools] = useState<Set<string>>(new Set());
   const { theme, setTheme } = useThemeContext();
   const [syncMode, setSyncMode] = useState("symlink");
@@ -898,7 +898,8 @@ export function Settings() {
       if (oldIdx < 0 || newIdx < 0) return;
 
       const newGroupKeys = arrayMove(groupKeys, oldIdx, newIdx);
-      const fullOrder = tools.map((t) => t.key);
+      // Agents not in use have no place of their own to save.
+      const fullOrder = tools.filter((t) => t.installed && t.enabled).map((t) => t.key);
       const groupKeySet = new Set(groupKeys);
       let cursor = 0;
       const newFullOrder = fullOrder.map((k) =>
