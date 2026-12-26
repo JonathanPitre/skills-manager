@@ -833,7 +833,8 @@ export function InstallSkills() {
     api.listSourceSkills(source)
       .then(({ ids, skills }) => {
         setSourceSkillIds((prev) => ({ ...prev, [source]: ids.map((id) => id.toLowerCase()) }));
-        setSourceContents((prev) => ({ ...prev, [source]: skills }));
+        // "Install all" may have finished first, with a full download.
+        setSourceContents((prev) => ({ [source]: skills, ...prev }));
       })
       .catch((error) => console.warn(`checking ${source} failed:`, error))
       .finally(() => checkingSources.current.delete(source));
