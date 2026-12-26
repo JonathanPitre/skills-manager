@@ -354,7 +354,8 @@ pub fn default_tool_adapters() -> Vec<ToolAdapter> {
             key: "gemini_cli".into(),
             display_name: "Gemini CLI".into(),
             relative_skills_dir: ".gemini/skills".into(),
-            relative_detect_dir: ".gemini".into(),
+            // Antigravity uses `~/.gemini` too, so the folder alone proves nothing.
+            relative_detect_dir: ".gemini/settings.json".into(),
             additional_detect_dirs: vec![],
             additional_scan_dirs: vec![],
             override_skills_dir: None,
