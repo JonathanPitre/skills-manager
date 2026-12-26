@@ -508,6 +508,10 @@
       "title": "Sin skills del mercado coincidentes"
     },
     "oneClickInstall": "Instalar",
+    "installAll": "Instalar todo",
+    "removeAll": "Eliminar todo",
+    "removeAllConfirm": "¿Eliminar {{count}} skill(s) de @{{source}} permanentemente? Esto elimina sus archivos de la biblioteca central, enlaces de preset y destinos sincronizados en agentes.",
+    "allInstalled": "{{count}} instalados: todos",
     "onlyThisContributor": "Solo este colaborador",
     "pagination": {
       "next": "Siguiente",
@@ -544,6 +548,9 @@
     "selectLocal": "Seleccionar archivo local...",
     "title": "Instalar skills",
     "toast": {
+      "installingAll": "Instalando {{count}} skill(s)...",
+      "successMany": "{{count}} skill(s) instalados",
+      "nothingToInstall": "Todos los skills de @{{source}} ya están instalados",
       "cancelled": "Instalación cancelada",
       "cloning": "Clonando repositorio...",
       "done": "Listo",
