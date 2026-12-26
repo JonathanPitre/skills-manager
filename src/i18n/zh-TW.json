@@ -486,6 +486,7 @@
     },
     "oneClickInstall": "一鍵安裝",
     "installAll": "全部安裝",
+    "installMissing": "安裝缺少的 {{count}} 個",
     "installedCount": "{{count}} 個已安裝",
     "removeAll": "全部刪除",
     "removeAllConfirm": "確定徹底刪除來自 @{{source}} 的 {{count}} 個 Skill 嗎？中央倉庫檔案、Preset 關聯和已同步到各 Agent 的目標都會被移除。",

@@ -509,6 +509,7 @@
     },
     "oneClickInstall": "Instalar",
     "installAll": "Instalar todo",
+    "installMissing": "Instalar {{count}} restantes",
     "installedCount": "{{count}} instalados",
     "removeAll": "Eliminar todo",
     "removeAllConfirm": "¿Eliminar {{count}} skill(s) de @{{source}} permanentemente? Esto elimina sus archivos de la biblioteca central, enlaces de preset y destinos sincronizados en agentes.",
