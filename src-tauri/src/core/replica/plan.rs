@@ -168,6 +168,7 @@ fn build_for(
     }
 
     let taken: HashSet<&str> = received.values().map(|r| r.source_id.as_str()).collect();
+    let mut deleted = Vec::new();
     for record in &library.skills_received {
         let id = record.source_id.as_str();
         if ids.contains(id) || taken.contains(id) {
@@ -175,8 +176,10 @@ fn build_for(
         }
         let step = library.plan_delete(record)?;
         library.plan_removals(record, &step.name, &mut agents)?;
-        skills.push(step);
+        deleted.push(step);
     }
+    library.block_recorded_folders(&members, &mut agents);
+    skills.extend(deleted);
 
     Ok(Plan {
         source: manifest.source.clone(),
@@ -270,7 +273,18 @@ impl Library {
             ..skill_step(entry, action)
         };
 
-        if let Some(record) = record.filter(|_| !nested) {
+        let others = || {
+            self.skills_received
+                .iter()
+                .filter(|other| record.map_or(true, |r| r.source_id != other.source_id))
+        };
+        // Another record holds the path until its own step has run, and a row
+        // holds it even while its folder is missing.
+        let promised = others().any(|other| path_key(&other.path) == key);
+        let at_path = self.skills.iter().find(|(other, _)| *other == key);
+        let taken = at_path.is_some_and(|(_, skill)| own.is_some_and(|id| skill.id != id));
+
+        if let Some(record) = record.filter(|_| !nested && !promised && !taken) {
             match current {
                 None if occupant.is_none() => return Ok(step(&record.local_id, Action::Add)),
                 Some(_) if occupant.as_ref().map_or(true, |o| *o == record.path) => {
@@ -284,6 +298,9 @@ impl Library {
                     // A move takes the folder's own links with it.
                     let moved = record.path != entry.path;
                     let edited = moved && disk.as_ref().is_some_and(|d| new_link(d, Some(record)))
+                        || disk
+                            .as_ref()
+                            .is_some_and(|d| collides(&d.kept, &entry.files))
                         || !incoming && !disk.is_some_and(|d| as_received(&d, record));
                     return Ok(ItemStep {
                         save_copy: edited,
@@ -294,36 +311,24 @@ impl Library {
             }
         }
 
-        // What is in the way: the folder at the path, or else the same id.
-        let at_path = occupant.as_ref().and_then(|o| {
-            let key = path_key(o);
-            self.skills.iter().find(|(other, _)| *other == key)
-        });
+        // What is in the way: the skill at the path, or else the same id.
         let same_id = self.skills.iter().find(|(_, skill)| skill.id == entry.id);
         let there = match (&occupant, record) {
-            (None, None) => same_id,
+            (None, None) => at_path.or(same_id),
             _ => at_path,
         };
         let local_id = own
             .or(there.map(|(_, skill)| skill.id.as_str()))
             .unwrap_or(&entry.id);
-        if occupant.is_none() && there.is_none() && !nested {
-            return Ok(step(local_id, Action::Add));
-        }
-
-        let held = self.skills_received.iter().any(|other| {
-            record.map_or(true, |r| r.source_id != other.source_id)
-                && (there.is_some_and(|(_, skill)| skill.id == other.local_id)
-                    || occupant
-                        .as_ref()
-                        .is_some_and(|o| path_key(o) == path_key(&other.path)))
-        });
+        let held = promised
+            || there.is_some_and(|(_, skill)| others().any(|other| skill.id == other.local_id));
         let id_in_use = record.is_none()
-            && same_id.is_some_and(|(at, _)| match &occupant {
-                Some(_) => at_path.is_none(),
-                None => manifest
-                    .iter()
-                    .any(|other| other.id != entry.id && path_key(&other.path) == *at),
+            && at_path.is_none()
+            && same_id.is_some_and(|(at, _)| {
+                occupant.is_some()
+                    || manifest
+                        .iter()
+                        .any(|other| other.id != entry.id && path_key(&other.path) == *at)
             });
         let blocked = if nested {
             Some("its path is inside, or around, another skill here")
@@ -339,6 +344,9 @@ impl Library {
                 reason: Some(reason.to_string()),
                 ..step(local_id, Action::Conflict)
             });
+        }
+        if occupant.is_none() && there.map_or(true, |(at, _)| *at == key) && !taken {
+            return Ok(step(local_id, Action::Add));
         }
         if let Some(occupant) = &occupant {
             let disk = scanned(&self.root.join(occupant))?;
@@ -484,7 +492,13 @@ impl Library {
             } else if preset.name == entry.name
                 && (skills.is_empty() || same_preset(preset, skills, &incoming))
             {
-                step(local_id, Action::Adopt)
+                ItemStep {
+                    // The received preset is left behind for this one.
+                    save_copy: record
+                        .zip(current)
+                        .is_some_and(|(r, (skills, p))| !same_preset(p, skills, &r.preset)),
+                    ..step(local_id, Action::Adopt)
+                }
             } else if replace.chose(&[&entry.name]) {
                 ItemStep {
                     save_copy: true,
@@ -570,11 +584,15 @@ impl Library {
                 disk.as_ref()
                     .is_some_and(|d| same_files(&d.files, files) && d.links.is_empty())
             };
+            // A link's record never lets the deploy replace a real folder.
+            let link_record = state == TargetState::RealDir
+                && named
+                && !self.rows_at(&target).any(|row| row.mode == "copy");
             let ours = named
                 || matches!(state, TargetState::Absent | TargetState::LinkToSource)
                 || (disk.as_ref().is_some_and(|d| d.kept.is_empty())
                     && (matches(&entry.files) || record.is_some_and(|r| matches(&r.files))));
-            if !ours {
+            if !ours || link_record {
                 steps.push(step(agent, Some(target), AgentAction::Blocked, false));
                 continue;
             }
@@ -603,6 +621,37 @@ impl Library {
             }
         }
         Ok(())
+    }
+
+    /// Blocks a deploy into a folder that another skill's row records, unless
+    /// this plan takes that skill out of it.
+    fn block_recorded_folders(&self, members: &HashMap<&str, &str>, steps: &mut [AgentStep]) {
+        let local_id = |source_id: &str| {
+            members.get(source_id).copied().or_else(|| {
+                let record = self
+                    .skills_received
+                    .iter()
+                    .find(|r| r.source_id == source_id);
+                record.map(|r| r.local_id.as_str())
+            })
+        };
+        let leaving: HashSet<(&str, PathBuf)> = steps
+            .iter()
+            .filter(|step| step.action == AgentAction::Remove)
+            .filter_map(|step| Some((local_id(&step.source_id)?, step.path.clone()?)))
+            .collect();
+        for step in steps {
+            let Some(path) = &step.path else { continue };
+            if step.action == AgentAction::Deploy
+                && self.rows_at(path).any(|row| {
+                    Some(row.skill_id.as_str()) != local_id(&step.source_id)
+                        && !leaving.contains(&(row.skill_id.as_str(), path.clone()))
+                })
+            {
+                step.action = AgentAction::Blocked;
+                step.save_copy = false;
+            }
+        }
     }
 
     /// The agent folders a deleted skill leaves.
@@ -667,6 +716,15 @@ fn new_link(disk: &Scan, record: Option<&ReceivedSkill>) -> bool {
     disk.links
         .iter()
         .any(|link| record.map_or(true, |r| !r.links.contains(link)))
+}
+
+/// Whether an ignored path is, holds or is inside an incoming one.
+fn collides(kept: &[String], files: &FileMap) -> bool {
+    let kept: Vec<String> = kept.iter().map(|path| path_key(path)).collect();
+    files.keys().map(|file| path_key(file)).any(|file| {
+        kept.iter()
+            .any(|k| *k == file || inside(k, &file) || inside(&file, k))
+    })
 }
 
 /// Name, description, icon and ordered members, never the sort order.
@@ -1242,6 +1300,10 @@ mod tests {
             let body = fs::read_to_string(library.join(file)).unwrap();
             write(&target, file, &body);
         }
+        record_target(store, name, agent, &target, "copy");
+    }
+
+    fn record_target(store: &SkillStore, name: &str, agent: &str, target: &Path, mode: &str) {
         let skill_id = id_of(store, name).unwrap();
         store
             .insert_target(&SkillTargetRecord {
@@ -1249,7 +1311,7 @@ mod tests {
                 skill_id,
                 tool: agent.into(),
                 target_path: target.to_string_lossy().into_owned(),
-                mode: "copy".into(),
+                mode: mode.into(),
                 status: "ok".into(),
                 synced_at: Some(1),
                 last_error: None,
@@ -1324,6 +1386,197 @@ mod tests {
             agent_outcomes(&plan(&pair)),
             [("s", "alpha", &AgentAction::Deploy, true)]
         );
+    }
+
+    #[test]
+    fn a_skill_does_not_move_onto_the_path_of_a_deleted_one() {
+        for s_removed in [false, true] {
+            let pair = Pair::new();
+            for name in ["s", "t"] {
+                both(&pair, name, &[("SKILL.md", name)]);
+                receive(&pair, name);
+            }
+            fs::remove_dir_all(folder(&pair, "replica", "t")).unwrap();
+            if s_removed {
+                fs::remove_dir_all(folder(&pair, "replica", "s")).unwrap();
+            }
+            let mut package = open(&pair);
+            package.manifest.skills.retain(|skill| skill.name == "s");
+            package.manifest.skills[0].path = "t".into();
+            let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+            assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Conflict, false)]);
+            assert_eq!(outcomes(&plan.skills, "t"), [(&Action::Delete, false)]);
+        }
+    }
+
+    #[test]
+    fn adopting_a_preset_saves_the_edited_one() {
+        let pair = Pair::new();
+        pair.skill("source", "s", &[("SKILL.md", "s")]);
+        pair.on("source", |store| preset(store, "p", "new", &[]));
+        pair.on("replica", |store| {
+            preset(store, "l-old", "old", &[]);
+            preset(store, "l-new", "new", &[]);
+        });
+        receive_preset(&pair, "p", "l-old", "old", &[]);
+        assert_eq!(
+            outcomes(&plan(&pair).presets, "new"),
+            [(&Action::Adopt, false)]
+        );
+        pair.on("replica", |store| {
+            store
+                .update_scenario("l-old", "old", Some("mine"), None)
+                .unwrap();
+            crate::core::sync_metadata::write_all_from_db(store).unwrap();
+        });
+        assert_eq!(
+            outcomes(&plan(&pair).presets, "new"),
+            [(&Action::Adopt, true)]
+        );
+    }
+
+    #[test]
+    fn another_skills_record_blocks_an_agent_folder_until_it_leaves() {
+        use AgentAction::*;
+        let pair = Pair::new();
+        pair.skill("source", "s", &[("SKILL.md", "s")]);
+        pair.skill("replica", "cat/s", &[("SKILL.md", "s")]);
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let target = pair.agent("replica", "alpha").join("s");
+        pair.on("replica", |store| {
+            record_target(store, "cat/s", "alpha", &target, "copy")
+        });
+        // Missing, then holding just what would be deployed.
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "alpha", &Blocked, false)]
+        );
+        write(&target, "SKILL.md", "s");
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "alpha", &Blocked, false)]
+        );
+        // Received and since deleted by the source, so the plan removes it.
+        receive_as(&pair, "cat/s", "old");
+        assert_eq!(
+            agent_outcomes(&plan(&pair))
+                .iter()
+                .map(|f| (f.0, f.2))
+                .collect::<Vec<_>>(),
+            [("cat/s", &Remove), ("s", &Deploy)]
+        );
+    }
+
+    #[test]
+    fn a_kept_file_in_the_way_of_an_incoming_one_is_saved() {
+        for (ignored, kept, incoming) in [
+            ("c.json", "c.json", "c.json"),
+            ("c.json", "C.json", "c.json"),
+            ("d", "d", "d/x"),
+            ("d/x", "d/x", "d"),
+        ] {
+            let pair = Pair::new();
+            both(&pair, "s", &[("SKILL.md", "s"), (".gitignore", ignored)]);
+            receive(&pair, "s");
+            write(&folder(&pair, "replica", "s"), kept, "mine");
+            write(&folder(&pair, "source", "s"), ".gitignore", "");
+            write(&folder(&pair, "source", "s"), incoming, "theirs");
+            assert_eq!(
+                outcomes(&plan(&pair).skills, "s"),
+                [(&Action::Update, true)],
+                "{kept} against {incoming}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_file_that_is_not_in_the_way_needs_no_copy() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s"), (".gitignore", ".env\n")]);
+        receive(&pair, "s");
+        write(&folder(&pair, "replica", "s"), ".env", "secret");
+        write(&folder(&pair, "source", "s"), "SKILL.md", "new");
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Update, false)]);
+    }
+
+    #[test]
+    fn a_skill_whose_folder_is_missing_still_holds_its_path() {
+        let pair = Pair::new();
+        let (_, local) = both(&pair, "s", &[("SKILL.md", "s")]);
+        both(&pair, "r", &[("SKILL.md", "r")]);
+        receive(&pair, "r");
+        let package = open(&pair);
+        let mut moved = open(&pair);
+        moved.manifest.skills.retain(|skill| skill.name == "r");
+        moved.manifest.skills[0].path = "s".into();
+        pair.on("replica", |store| {
+            // Removed while the app runs, so the row is still there.
+            fs::remove_dir_all(folder(&pair, "replica", "s")).unwrap();
+            let plan = |package| build(store, package, &ReplaceChoice::default()).unwrap();
+            let added = plan(&package);
+            assert_eq!(outcomes(&added.skills, "s"), [(&Action::Add, false)]);
+            assert!(added.skills.iter().any(|s| s.local_id == local));
+            // A received skill cannot move there either.
+            assert_eq!(
+                outcomes(&plan(&moved).skills, "r"),
+                [(&Action::Conflict, false)]
+            );
+        });
+    }
+
+    #[test]
+    fn a_real_folder_under_a_link_record_blocks() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let target = pair.agent("replica", "alpha").join("s");
+        write(&target, "SKILL.md", "s");
+        pair.on("replica", |store| {
+            record_target(store, "s", "alpha", &target, "symlink")
+        });
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "alpha", &AgentAction::Blocked, false)]
+        );
+    }
+
+    #[test]
+    fn a_disabled_agent_still_loses_a_skill_it_no_longer_gets() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.on("replica", |store| {
+            deploy(store, &pair, "replica", "s", "beta");
+            store.set_setting("disabled_tools", r#"["beta"]"#).unwrap();
+        });
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "beta", &AgentAction::Remove, false)]
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_copy_with_an_ignored_file_blocks() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s"), (".gitignore", ".env\n")]);
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let target = pair.agent("replica", "alpha").join("s");
+        write(&target, "SKILL.md", "s");
+        write(&target, ".gitignore", ".env\n");
+        let found = |pair: &Pair| agent_outcomes(&plan(pair))[0].2.clone();
+        assert_eq!(found(&pair), AgentAction::Deploy);
+        write(&target, ".env", "secret");
+        assert_eq!(found(&pair), AgentAction::Blocked);
     }
 
     #[test]
