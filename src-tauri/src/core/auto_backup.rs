@@ -219,6 +219,10 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
     let Ok(_lock) = RepoLock::acquire("auto backup") else {
         return Outcome::Skipped("repo busy");
     };
+    // A first replica apply may have held the lock since the check above.
+    if !is_enabled(store) {
+        return Outcome::Skipped("disabled");
+    }
     // Before the check below, which reports any error as a quiet skip: an
     // unreadable repo format must reach the backup card, not stall silently.
     if let Err(e) = git_backup::ensure_files_ref_format(&skills_dir) {
@@ -348,6 +352,10 @@ pub fn commit_on_exit(store: &SkillStore) {
     let Ok(_lock) = RepoLock::acquire("auto backup on exit") else {
         return;
     };
+    // A first replica apply may have held the lock since the check above.
+    if !is_enabled(store) {
+        return;
+    }
     if git_backup::ensure_no_interrupted_git_operation(&skills_dir).is_err() {
         return;
     }
