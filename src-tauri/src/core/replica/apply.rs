@@ -5120,6 +5120,41 @@ mod tests {
         }
 
         #[test]
+        fn a_link_to_a_sent_file_is_saved_before_it_goes() {
+            const FILES: &[(&str, &str)] =
+                &[("SKILL.md", "v1"), ("a.md", "same"), ("b.md", "same")];
+            for deleted in [false, true] {
+                let pair = Pair::new();
+                setting(&pair, "sync_mode", "copy");
+                pair.skill("source", "other", &[("SKILL.md", "o")]);
+                let id = pair.skill("source", "s", FILES);
+                give(&pair, "source", &id, "alpha");
+                sync(&pair);
+                let folders = [
+                    pair.library("replica").join("s"),
+                    pair.agent("replica", "alpha").join("s"),
+                ];
+                for folder in &folders {
+                    fs::remove_file(folder.join("b.md")).unwrap();
+                    symlink("a.md", folder.join("b.md")).unwrap();
+                }
+                if deleted {
+                    remove_on_source(&pair, &id);
+                } else {
+                    edit(&pair, "source", "s", "SKILL.md", "v2");
+                }
+                let report = sync(&pair);
+                assert!(report.plan.skills.iter().any(|step| step.save_copy));
+                assert!(report.plan.agents[0].save_copy);
+                let copies = report.saved_to.unwrap();
+                for copy in ["skills/s/b.md", "agents/alpha/s/b.md"] {
+                    let link = fs::read_link(copies.join(copy)).unwrap();
+                    assert_eq!(link, Path::new("a.md"), "{copy}");
+                }
+            }
+        }
+
+        #[test]
         fn a_kept_link_stays_a_link_and_a_pipe_does_not_hang() {
             let pair = Pair::new();
             pair.skill("source", "s", V1);

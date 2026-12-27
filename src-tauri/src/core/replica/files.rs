@@ -109,7 +109,7 @@ impl IgnoreRules {
 pub struct Scan {
     pub files: FileMap,
     pub kept: Vec<String>,  // topmost ignored paths, plus any `.git`
-    pub links: Vec<String>, // links that are not sent
+    pub links: Vec<String>, // every link, though a sent one is also in `files`
 }
 
 pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
@@ -144,6 +144,9 @@ pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
             // Junctions count as symlinks here, and are never walked into.
             scan.links.push(relative);
         } else if kind.is_file() || kind.is_symlink() {
+            if kind.is_symlink() {
+                scan.links.push(relative.clone());
+            }
             let file = file_entry(entry.path())
                 .with_context(|| format!("cannot read {}", entry.path().display()))?;
             scan.files.insert(relative, file);
@@ -343,7 +346,7 @@ mod tests {
         let s = scanned(dir.path());
         assert_eq!(keys(&s.files), ["SKILL.md", "in.md", "sub/y.md"]);
         assert_eq!(s.files["in.md"], s.files["SKILL.md"]);
-        assert_eq!(s.links, ["dead", "dir", "out"]);
+        assert_eq!(s.links, ["dead", "dir", "in.md", "out"]);
     }
 
     #[test]

@@ -173,6 +173,8 @@ fn skill_entry(
         .source_ref
         .as_deref()
         .and_then(|source_ref| public_source_ref(&record.source_type, source_ref));
+    let mut unsent = found.links;
+    unsent.retain(|link| !found.files.contains_key(link));
     let entry = SkillEntry {
         path,
         id: record.id,
@@ -187,7 +189,7 @@ fn skill_entry(
         source_revision: record.source_revision.filter(|_| remote),
         source_type: record.source_type,
     };
-    Ok((entry, found.links))
+    Ok((entry, unsent))
 }
 
 /// This library's id as a source, made on first use.
@@ -776,6 +778,8 @@ mod tests {
         pair.skill("source", "one", &[("SKILL.md", "s")]);
         let link = pair.library("source").join("one/out");
         std::os::unix::fs::symlink("/etc/hostname", link).unwrap();
+        let sent = pair.library("source").join("one/in.md");
+        std::os::unix::fs::symlink("SKILL.md", sent).unwrap();
         pair.on("source", |store| {
             let out = pair.library("source").join("../p.zip");
             let report = pack(store, &out).unwrap();
