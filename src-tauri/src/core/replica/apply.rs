@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::files::{file_entry, same_files, FileMap};
 use super::package::{Package, PresetEntry, SkillEntry};
 use super::plan::{
-    self, as_received, collides, exists, inside, occupant, read_records, scanned, Action, ItemStep,
-    Plan, ReplaceChoice,
+    self, as_received, collides, exists, holds_reason, inside, occupant, places, read_records,
+    scanned, skills_below, skills_by_path, Action, ItemStep, Places, Plan, ReplaceChoice,
 };
 use super::state::{self, ReceivedPreset, ReceivedSkill, ReplicaState};
 use crate::core::audit_log::AuditDraft;
@@ -239,38 +239,34 @@ impl Run<'_> {
             .find(|r| r.source_id == entry.id)
             .or_else(|| records.iter().find(|r| r.local_id == step.local_id));
 
-        // What gives way at the new path, and the received folder if it is
+        // What gives way at the new path, and the skill's own folder if it is
         // elsewhere. Both are found now: on a disk that ignores case, the new
         // folder can look like either.
+        let rows = skills_by_path(self.store)?;
         let there = occupant(&self.root, &entry.path)?;
-        let row = self.store.get_skill_by_id(&step.local_id)?;
-        let at = row.and_then(|row| relative_skill_path(&row.central_path).ok());
-        let moved = at.as_ref() == Some(&entry.path);
-        let from = record.map(|r| r.path.clone()).or(at);
-        let received = match from {
-            Some(from) if exists(&self.root.join(&from))? => occupant(&self.root, &from)?,
-            _ => None,
-        };
+        let Places { home, left } = places(&self.root, &rows, &step.local_id, record, entry)?;
         let below = |inner: &str, outer: &str| inside(&path_key(inner), &path_key(outer));
-        let (old, left) = match (there, received) {
-            (None, received) => (received, None),
-            // An interrupted move into the received folder: only the parent of
-            // the new one is left there.
-            (Some(there), Some(received)) if moved && below(&there, &received) => {
-                (Some(there), None)
-            }
-            (Some(there), Some(received)) if below(&there, &received) => (Some(received), None),
-            (Some(there), Some(received)) if there == received || below(&received, &there) => {
-                (Some(there), None)
-            }
+        let (old, left) = match (there.clone(), home.clone()) {
+            (None, home) => (home, None),
+            (Some(there), Some(home)) if there == home => (Some(there), left),
+            (Some(there), Some(home)) if below(&there, &home) => (Some(home), None),
+            (Some(there), Some(home)) if below(&home, &there) => (Some(there), None),
             both => both,
         };
 
         let in_place = matches!(step.action, Action::Unchanged | Action::Adopt)
-            && old.as_ref() == Some(&entry.path);
+            && old.as_ref() == Some(&entry.path)
+            && home.as_ref().map_or(true, |home| *home == entry.path);
         if !in_place {
             self.check_parent(&entry.path)?;
-            self.build(entry, old.as_deref())?;
+            // Ignored files of another skill inside its folder are not its own.
+            let key = path_key(&entry.path);
+            let other = rows
+                .iter()
+                .any(|(at, skill)| *at == key && skill.id != step.local_id)
+                && home.as_ref().is_some_and(|h| below(&entry.path, h));
+            let kept_from = home.as_ref().or(there.as_ref());
+            self.build(entry, kept_from.map(String::as_str), other)?;
             reached("built");
             if let Some(old) = &old {
                 self.take_out(old, Some(&entry.path), &step.local_id)?;
@@ -312,8 +308,9 @@ impl Run<'_> {
     }
 
     /// Puts the incoming files in `.replica-work/new`, then the ignored paths
-    /// of `old` that do not collide with one.
-    fn build(&self, entry: &SkillEntry, old: Option<&str>) -> Result<()> {
+    /// of `from` that do not collide with one. `other` tells that the new
+    /// path is inside `from`, and that a different skill is there.
+    fn build(&self, entry: &SkillEntry, from: Option<&str>, other: bool) -> Result<()> {
         let new = work_dir().join("new");
         fs::create_dir_all(&new)?;
         for (relative, file) in &entry.files {
@@ -324,20 +321,38 @@ impl Run<'_> {
             #[cfg(unix)]
             set_executable(&to, file.executable)?;
         }
-        let Some(old) = old.map(|old| self.root.join(old)) else {
+        let Some(from) = from else {
             return Ok(());
         };
-        for path in scanned(&old)?.map_or(Vec::new(), |disk| disk.kept) {
-            if !collides(std::slice::from_ref(&path), &entry.files) {
-                copy_tree(&old.join(&path), &new.join(&path))
-                    .with_context(|| format!("cannot keep {path}"))?;
+        let folder = self.root.join(from);
+        let Some(disk) = scanned(&folder)? else {
+            return Ok(());
+        };
+        let place = path_key(&entry.path);
+        for path in disk.kept {
+            let at = path_key(&format!("{from}/{path}"));
+            let others = other && (at == place || inside(&at, &place) || inside(&place, &at));
+            if others || collides(std::slice::from_ref(&path), &entry.files) {
+                continue;
             }
+            let parents: Vec<&Path> = Path::new(&path).ancestors().skip(1).collect();
+            for parent in parents.iter().rev() {
+                copy_dir(&folder.join(parent), &new.join(parent))?;
+            }
+            copy_tree(&folder.join(&path), &new.join(&path))
+                .with_context(|| format!("cannot keep {path}"))?;
         }
         Ok(())
     }
 
     /// Moves a skill's folder to `.replica-work/old`, after noting where it was.
+    /// Refuses a folder that holds another skill, unless that one gives way.
     fn take_out(&self, old: &str, new: Option<&str>, local_id: &str) -> Result<()> {
+        let rows = skills_by_path(self.store)?;
+        let replaced = new.map(path_key);
+        for (at, skill) in skills_below(&rows, old, local_id) {
+            ensure!(replaced.as_ref() == Some(at), holds_reason(skill));
+        }
         let folder = self.root.join(old);
         let real = fs::canonicalize(&folder)
             .with_context(|| format!("cannot read {}", folder.display()))?;
@@ -683,20 +698,11 @@ fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
     let was = root.join(&journal.old);
     let place = root.join(journal.new.as_ref().unwrap_or(&journal.old));
     let placed = exists(&place)?;
-    if let Some(new) = journal.new.as_ref().filter(|new| **new != journal.old) {
+    if let Some(new) = &journal.new {
         // The skill is at its new path, so its metadata must not say the old
         // one: a launch would drop its row, and with it its own presets.
         if placed && !exists(&work.join("new"))? {
-            let file = sync_metadata::metadata_dir()
-                .join("skills")
-                .join(format!("{}.json", journal.local_id));
-            let meta = fs::read(&file).ok();
-            let meta = meta.and_then(|body| serde_json::from_slice::<SkillMetaFile>(&body).ok());
-            if let Some(mut meta) = meta.filter(|meta| meta.path == journal.old) {
-                meta.path_key = path_key(new);
-                meta.path = new.clone();
-                state::write_json(&file, &meta)?;
-            }
+            move_metadata(journal, new)?;
         }
     }
     if !exists(&old)? {
@@ -712,6 +718,33 @@ fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
         }
     }
     save(&old, &saved.join("skills").join(&journal.old))
+}
+
+/// Tells the metadata that the skill moved from the old folder to `new`.
+fn move_metadata(journal: &Journal, new: &str) -> Result<()> {
+    let folder = sync_metadata::metadata_dir().join("skills");
+    let read = |file: &Path| -> Option<SkillMetaFile> {
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    };
+    let own = folder.join(format!("{}.json", journal.local_id));
+    let (was, key) = (path_key(&journal.old), path_key(new));
+    let Some(mut meta) = read(&own).filter(|meta| {
+        let at = path_key(&meta.path);
+        meta.path != new && (at == was || inside(&at, &was))
+    }) else {
+        return Ok(());
+    };
+    // Two files with one path stop the next launch, so the skill that gave way
+    // goes first.
+    for file in fs::read_dir(&folder)? {
+        let file = file?.path();
+        if file != own && read(&file).is_some_and(|other| path_key(&other.path) == key) {
+            fs::remove_file(&file)?;
+        }
+    }
+    meta.path_key = key;
+    meta.path = new.to_string();
+    state::write_json(&own, &meta)
 }
 
 fn work_dir() -> PathBuf {
@@ -774,6 +807,21 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Creates `to` with the permissions of `from`, before anything private goes in.
+/// The owner can always write, or the folder could not be filled or removed.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(from)?.permissions().mode();
+        fs::set_permissions(to, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = from;
+    Ok(())
+}
+
 /// Copies links as links. Skips sockets and pipes: reading one would hang.
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let kind = fs::symlink_metadata(from)?.file_type();
@@ -783,7 +831,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     if kind.is_symlink() {
         central_repo::copy_symlink(from, to)?;
     } else if kind.is_dir() {
-        fs::create_dir_all(to)?;
+        copy_dir(from, to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             copy_tree(&entry.path(), &to.join(entry.file_name()))?;
@@ -1595,7 +1643,8 @@ mod tests {
             &points,
             |pair| {
                 let id = edited(pair);
-                pair.skill("replica", "t", &[("SKILL.md", "theirs")]);
+                let theirs = &[("SKILL.md", "theirs"), V1[1], (".env", "theirs")];
+                pair.skill("replica", "t", theirs);
                 move_skill(pair, "source", &id, "t");
                 edit(pair, "source", "t", "SKILL.md", "v2");
             },
@@ -1607,13 +1656,255 @@ mod tests {
                     ("skills/s/SKILL.md", "mine"),
                     ("skills/s/.env", "secret"),
                     ("skills/t/SKILL.md", "theirs"),
+                    ("skills/t/.env", "theirs"),
                 ] {
                     assert!(copies.contains(&(file.into(), body.into())), "{point}");
                 }
+                let env = (".env".to_string(), "secret".to_string());
+                assert!(files(pair, "t").contains(&env), "{point}");
                 let own = presets(pair).into_iter().find(|p| p.0 == "own");
                 assert_eq!(own.unwrap().2, [rows(pair)[1].1.clone()], "{point}");
             },
         );
+    }
+
+    /// Moves a skill on the replica as if it had been received there.
+    fn received_at(pair: &Pair, id: &str, to: &str) {
+        move_skill(pair, "replica", id, to);
+        pair.on("replica", |_| {
+            let records: Vec<ReceivedSkill> = read_records("skills").unwrap();
+            let mut record = records.into_iter().find(|r| r.local_id == id).unwrap();
+            record.path = to.to_string();
+            let file = format!("skills/{}.json", record.source_id);
+            state::write_json(&state::dir().join(file), &record).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_interrupted_replace_around_or_inside_the_skill_finishes() {
+        for (from, to) in [("s/t", "s"), ("s", "s/t")] {
+            stopped(
+                &[SWAP, &["replaced row"]].concat(),
+                |pair| {
+                    let id = pair.skill("source", "s", V1);
+                    sync(pair);
+                    if from != "s" {
+                        received_at(pair, &id, "moving");
+                        received_at(pair, &id, from);
+                    }
+                    edit(pair, "replica", from, "SKILL.md", "mine");
+                    edit(pair, "replica", from, ".env", "secret");
+                    preset(pair, "replica", "own", "own", &[&id]);
+                    let theirs = &[("SKILL.md", "theirs"), V1[1], (".env", "theirs")];
+                    pair.skill("replica", to, theirs);
+                    move_skill(pair, "source", &id, "moving");
+                    move_skill(pair, "source", &id, to);
+                    edit(pair, "source", to, "SKILL.md", "v2");
+                },
+                |pair, point| {
+                    assert_eq!(row_paths(pair), ["other", to], "{point}");
+                    let expected = owned(&[("SKILL.md", "v2"), V1[1], (".env", "secret")]);
+                    assert_eq!(files(pair, to), expected, "{point}");
+                    let copies = saved(pair);
+                    for (at, body) in [(from, "mine"), (to, "theirs")] {
+                        let file = (format!("skills/{at}/SKILL.md"), body.to_string());
+                        assert!(copies.contains(&file), "{point}: {copies:?}");
+                    }
+                    let own = presets(pair).into_iter().find(|p| p.0 == "own");
+                    assert_eq!(own.unwrap().2, [rows(pair)[1].1.clone()], "{point}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_adopted_folder_gets_the_received_skills_ignored_files() {
+        let pair = Pair::new();
+        let id = pair.skill("source", "s", V1);
+        sync(&pair);
+        edit(&pair, "replica", "s", ".env", "secret");
+        pair.skill("replica", "t", &[V1[0], V1[1], (".env", "theirs")]);
+        move_skill(&pair, "source", &id, "t");
+        let report = sync(&pair);
+        assert_eq!(actions(&report), [Action::Adopt]);
+        assert!(report.plan.skills[0].save_copy);
+        assert!(files(&pair, "t").contains(&(".env".into(), "secret".into())));
+        assert!(saved(&pair).contains(&("skills/t/.env".into(), "theirs".into())));
+        assert_eq!(rows(&pair), [("t".to_string(), id)]);
+    }
+
+    #[test]
+    fn a_replaced_local_skill_keeps_its_ignored_files() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        let mine = &[("SKILL.md", "mine"), V1[1], (".env", "secret")];
+        pair.skill("replica", "s", mine);
+        sync_with(&pair, &all());
+        assert!(files(&pair, "s").contains(&(".env".into(), "secret".into())));
+    }
+
+    #[test]
+    fn a_replaced_folder_without_a_row_keeps_its_ignored_files() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        pair.skill("replica", "other", &[("SKILL.md", "o")]);
+        edit(&pair, "replica", "s", "SKILL.md", "mine");
+        edit(&pair, "replica", "s", ".gitignore", ".env\n");
+        edit(&pair, "replica", "s", ".env", "secret");
+        sync_with(&pair, &all());
+        assert!(files(&pair, "s").contains(&(".env".into(), "secret".into())));
+    }
+
+    #[test]
+    fn a_local_skill_made_at_a_received_path_does_not_move() {
+        let pair = Pair::new();
+        pair.skill("source", "other", &[("SKILL.md", "o")]);
+        let id = pair.skill("source", "s", V1);
+        sync(&pair);
+        pair.on("replica", |store| {
+            fs::remove_dir_all(pair.library("replica").join("s")).unwrap();
+            store.delete_skill(&id).unwrap();
+            sync_metadata::write_all_from_db(store).unwrap();
+        });
+        let mine = pair.skill("replica", "s", &[("SKILL.md", "mine")]);
+        move_skill(&pair, "source", &id, "t");
+        sync(&pair);
+        assert_eq!(files(&pair, "s"), owned(&[("SKILL.md", "mine")]));
+        assert_eq!(files(&pair, "t"), owned(V1));
+        assert!(rows(&pair).contains(&("s".to_string(), mine)));
+        assert!(rows(&pair).contains(&("t".to_string(), id)));
+    }
+
+    #[test]
+    fn a_folder_that_holds_another_skill_is_not_deleted_or_moved() {
+        for deleted in [true, false] {
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            let id = pair.skill("source", "s", V1);
+            sync(&pair);
+            let inner = pair.skill("replica", "s/mine", &[("SKILL.md", "inner")]);
+            let before = files(&pair, "s");
+            if deleted {
+                remove_on_source(&pair, &id);
+            } else {
+                move_skill(&pair, "source", &id, "t");
+            }
+            let package = pair.package();
+            for dry_run in [true, false] {
+                let report = run(&pair, &package, &all(), dry_run);
+                assert_eq!(messages(&report), [""; 0]);
+                let mut steps = report.plan.skills.iter();
+                let step = steps.find(|step| step.source_id == id).unwrap();
+                assert_eq!(step.action, Action::Conflict);
+                let reason = step.reason.as_deref().unwrap();
+                assert!(reason.contains("mine"), "{reason}");
+            }
+            assert_eq!(files(&pair, "s"), before);
+            assert!(rows(&pair).contains(&("s/mine".to_string(), inner)));
+            assert!(rows(&pair).contains(&("s".to_string(), id)));
+        }
+    }
+
+    #[test]
+    fn a_skill_added_inside_after_the_plan_stops_the_delete() {
+        let pair = Pair::new();
+        pair.skill("source", "other", &[("SKILL.md", "o")]);
+        let id = pair.skill("source", "s", V1);
+        sync(&pair);
+        remove_on_source(&pair, &id);
+        let path = pair.package();
+        let package = Package::open(&path).unwrap();
+        let plan = pair.on("replica", |store| {
+            plan::build(store, &package, &all()).unwrap()
+        });
+        pair.skill("replica", "s/mine", &[("SKILL.md", "inner")]);
+        pair.on("replica", |store| {
+            let run = Run {
+                store,
+                package: &package,
+                root: central_repo::skills_dir(),
+                saved: base(&pair).join("replica-saved/now"),
+            };
+            let failed = run.all(&plan).unwrap();
+            assert_eq!(failed.len(), 1);
+            assert!(failed[0].message.contains("mine"), "{}", failed[0].message);
+        });
+        assert_eq!(row_paths(&pair), ["other", "s", "s/mine"]);
+        assert!(files(&pair, "s").contains(&("mine/SKILL.md".into(), "inner".into())));
+    }
+
+    #[test]
+    fn a_deleted_skill_moved_into_another_one_stays_with_it() {
+        let pair = Pair::new();
+        pair.skill("source", "other", &[("SKILL.md", "o")]);
+        let outer = pair.skill("source", "s", V1);
+        let inner = pair.skill("source", "unrelated", &[("SKILL.md", "inner")]);
+        sync(&pair);
+        move_skill(&pair, "replica", &inner, "s/inner");
+        remove_on_source(&pair, &outer);
+        remove_on_source(&pair, &inner);
+        let report = sync(&pair);
+        let step = report.plan.skills.iter().find(|s| s.source_id == outer);
+        assert_eq!(step.unwrap().action, Action::Conflict);
+        assert_eq!(messages(&report), [""; 0]);
+        assert_eq!(row_paths(&pair), ["other", "s", "s/inner"]);
+    }
+
+    #[test]
+    fn a_folder_is_deleted_once_the_skills_inside_it_leave() {
+        // The inner one is deleted too, or moves out.
+        for inner_deleted in [true, false] {
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            let outer = pair.skill("source", "s", V1);
+            let inner = pair.skill("source", "u", &[("SKILL.md", "inner")]);
+            sync(&pair);
+            received_at(&pair, &inner, "s/inner");
+            remove_on_source(&pair, &outer);
+            if inner_deleted {
+                remove_on_source(&pair, &inner);
+            }
+            sync(&pair);
+            let left: &[&str] = match inner_deleted {
+                true => &["other"],
+                false => &["other", "u"],
+            };
+            assert_eq!(row_paths(&pair), left);
+            assert_eq!(files(&pair, "s"), []);
+            assert_eq!(records(&pair).len(), left.len());
+        }
+    }
+
+    #[test]
+    fn a_received_skill_moved_here_is_brought_back() {
+        // Its old place is empty, or holds a new skill.
+        for occupied in [false, true] {
+            let pair = Pair::new();
+            let id = pair.skill("source", "s", V1);
+            sync(&pair);
+            move_skill(&pair, "replica", &id, "u");
+            edit(&pair, "replica", "u", "SKILL.md", "mine");
+            edit(&pair, "replica", "u", ".env", "secret");
+            if occupied {
+                pair.skill("replica", "s", &[("SKILL.md", "new")]);
+            }
+            let report = sync_with(&pair, &all());
+            let action = if occupied {
+                Action::Replace
+            } else {
+                Action::Update
+            };
+            assert_eq!(actions(&report), [action]);
+            assert!(report.plan.skills[0].save_copy);
+            assert_eq!(rows(&pair), [("s".to_string(), id)]);
+            assert_eq!(files(&pair, "u"), []);
+            let expected = owned(&[V1[0], V1[1], (".env", "secret")]);
+            assert_eq!(files(&pair, "s"), expected);
+            let copies = saved(&pair);
+            assert!(copies.contains(&("skills/u/SKILL.md".into(), "mine".into())));
+            let new = ("skills/s/SKILL.md".to_string(), "new".to_string());
+            assert_eq!(copies.contains(&new), occupied);
+        }
     }
 
     #[test]
@@ -2111,6 +2402,53 @@ mod tests {
                 Path::new("/dev/null")
             );
             assert!(fs::symlink_metadata(folder.join("SKILL.md")).is_ok());
+        }
+
+        #[test]
+        fn private_folders_stay_private() {
+            let pair = Pair::new();
+            let ignore = (".gitignore", ".env\nkeys/\n");
+            pair.skill("source", "s", &[("SKILL.md", "v1"), ignore]);
+            sync(&pair);
+            edit(&pair, "replica", "s", "keys/id", "secret");
+            edit(&pair, "replica", "s", "sub/.env", "secret");
+            let folder = pair.library("replica").join("s");
+            for name in ["keys", "sub", ""] {
+                let private = fs::Permissions::from_mode(0o700);
+                fs::set_permissions(folder.join(name), private).unwrap();
+            }
+            edit(&pair, "source", "s", "SKILL.md", "v2");
+            sync(&pair);
+            for name in ["keys", "sub", ""] {
+                let mode = fs::metadata(folder.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_kept_read_only_folder_is_carried() {
+            let pair = Pair::new();
+            let ignore = (".gitignore", "keys/\n");
+            pair.skill("source", "s", &[("SKILL.md", "v1"), ignore]);
+            sync(&pair);
+            edit(&pair, "replica", "s", "keys/id", "secret");
+            let keys = pair.library("replica").join("s/keys");
+            fs::set_permissions(&keys, fs::Permissions::from_mode(0o500)).unwrap();
+            edit(&pair, "source", "s", "SKILL.md", "v2");
+            let report = sync(&pair);
+            assert_eq!(messages(&report), [""; 0]);
+            assert!(files(&pair, "s").contains(&("keys/id".into(), "secret".into())));
+            let mode = fs::metadata(&keys).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // The old folder could not be deleted, so it was saved. Let the
+            // temporary folder go.
+            let old = report.saved_to.unwrap().join("skills/s/keys");
+            if old.exists() {
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
 
         #[test]

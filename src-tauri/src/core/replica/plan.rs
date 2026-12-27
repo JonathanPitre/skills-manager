@@ -172,13 +172,18 @@ fn build_for(
 
     let taken: HashSet<&str> = received.values().map(|r| r.source_id.as_str()).collect();
     let mut deleted = Vec::new();
-    for record in &library.skills_received {
-        let id = record.source_id.as_str();
-        if ids.contains(id) || taken.contains(id) {
-            continue;
+    let mut leaving: Vec<&ReceivedSkill> = library
+        .skills_received
+        .iter()
+        .filter(|r| !ids.contains(r.source_id.as_str()) && !taken.contains(r.source_id.as_str()))
+        .collect();
+    // A folder inside another one goes first.
+    leaving.sort_by_key(|r| std::cmp::Reverse(path_key(&r.path).len()));
+    for record in leaving {
+        let step = library.plan_delete(record, &skills, &deleted)?;
+        if step.action == Action::Delete {
+            library.plan_removals(record, &step.name, &mut agents)?;
         }
-        let step = library.plan_delete(record)?;
-        library.plan_removals(record, &step.name, &mut agents)?;
         deleted.push(step);
     }
     // Skills whose place a synced one takes: their agent folders go with it.
@@ -256,14 +261,7 @@ impl Library {
     fn read(store: &SkillStore) -> Result<Self> {
         Ok(Self {
             root: central_repo::skills_dir(),
-            skills: store
-                .get_all_skills()?
-                .into_iter()
-                .filter_map(|skill| {
-                    let path = relative_skill_path(&skill.central_path).ok()?;
-                    Some((path_key(&path), skill))
-                })
-                .collect(),
+            skills: skills_by_path(store)?,
             skills_received: read_records("skills")?,
             targets: store.get_all_targets()?,
             adapters: all_tool_adapters(store),
@@ -279,10 +277,6 @@ impl Library {
         replace: &ReplaceChoice,
     ) -> Result<ItemStep> {
         let key = path_key(&entry.path);
-        let current = match record {
-            Some(r) if exists(&self.root.join(&r.path))? => Some(r),
-            _ => None,
-        };
         let occupant = occupant(&self.root, &entry.path)?;
         let own = record.map(|r| r.local_id.as_str());
         let nested = self.skills.iter().any(|(other, skill)| {
@@ -307,33 +301,6 @@ impl Library {
         let at_path = self.skills.iter().find(|(other, _)| *other == key);
         let taken = at_path.is_some_and(|(_, skill)| own.is_some_and(|id| skill.id != id));
 
-        if let Some(record) = record.filter(|_| !nested && !promised && !taken) {
-            match current {
-                None if occupant.is_none() => return Ok(step(&record.local_id, Action::Add)),
-                Some(_) if occupant.as_ref().map_or(true, |o| *o == record.path) => {
-                    let disk = scanned(&self.root.join(&record.path))?;
-                    let incoming = disk
-                        .as_ref()
-                        .is_some_and(|d| same_files(&d.files, &entry.files));
-                    if incoming && record.path == entry.path {
-                        return Ok(step(&record.local_id, Action::Unchanged));
-                    }
-                    // A move takes the folder's own links with it.
-                    let moved = record.path != entry.path;
-                    let edited = moved && disk.as_ref().is_some_and(|d| new_link(d, Some(record)))
-                        || disk
-                            .as_ref()
-                            .is_some_and(|d| collides(&d.kept, &entry.files))
-                        || !incoming && !disk.is_some_and(|d| as_received(&d, record));
-                    return Ok(ItemStep {
-                        save_copy: edited,
-                        ..step(&record.local_id, Action::Update)
-                    });
-                }
-                _ => {}
-            }
-        }
-
         // What is in the way: the skill at the path, or else the same id.
         let same_id = self.skills.iter().find(|(_, skill)| skill.id == entry.id);
         let there = match (&occupant, record) {
@@ -343,6 +310,56 @@ impl Library {
         let local_id = own
             .or(there.map(|(_, skill)| skill.id.as_str()))
             .unwrap_or(&entry.id);
+        let Places { home, left } = places(&self.root, &self.skills, local_id, record, entry)?;
+        for folder in home.iter().chain(&left) {
+            let mut held = skills_below(&self.skills, folder, local_id);
+            if let Some((_, skill)) = held.find(|(at, _)| *at != key) {
+                return Ok(ItemStep {
+                    reason: Some(holds_reason(skill)),
+                    ..step(local_id, Action::Conflict)
+                });
+            }
+        }
+        let left = match &left {
+            Some(left) => needs_copy(&self.root.join(left), record)?,
+            None => false,
+        };
+
+        if let Some(record) = record.filter(|_| !nested && !promised && !taken) {
+            match &home {
+                None if occupant.is_none() => return Ok(step(&record.local_id, Action::Add)),
+                Some(home) if occupant.as_ref().map_or(true, |o| o == home) => {
+                    let disk = scanned(&self.root.join(home))?;
+                    let incoming = disk
+                        .as_ref()
+                        .is_some_and(|d| same_files(&d.files, &entry.files));
+                    let moved = *home != entry.path;
+                    if incoming && !moved {
+                        // An interrupted move has yet to be recorded.
+                        let action = match record.path == entry.path {
+                            true => Action::Unchanged,
+                            false => Action::Adopt,
+                        };
+                        return Ok(ItemStep {
+                            save_copy: left,
+                            ..step(&record.local_id, action)
+                        });
+                    }
+                    // A move takes the folder's own links with it.
+                    let edited = moved && disk.as_ref().is_some_and(|d| new_link(d, Some(record)))
+                        || disk
+                            .as_ref()
+                            .is_some_and(|d| collides(&d.kept, &entry.files))
+                        || !incoming && !disk.is_some_and(|d| as_received(&d, record));
+                    return Ok(ItemStep {
+                        save_copy: edited || left,
+                        ..step(&record.local_id, Action::Update)
+                    });
+                }
+                _ => {}
+            }
+        }
+
         let held = promised
             || there.is_some_and(|(_, skill)| others().any(|other| skill.id == other.local_id));
         let id_in_use = record.is_none()
@@ -374,14 +391,17 @@ impl Library {
         if let Some(occupant) = &occupant {
             let disk = scanned(&self.root.join(occupant))?;
             if let Some(disk) = disk.filter(|d| same_files(&d.files, &entry.files)) {
-                // Adopting can still rename this folder, or leave the received one.
+                // Adopting can still rename this folder, or give it the ignored
+                // files of the received one, which then goes.
                 let renamed = *occupant != entry.path && new_link(&disk, record);
-                let left = match current {
-                    Some(received) => self.plan_delete(received)?.save_copy,
+                let replaced = match home.filter(|home| home != occupant) {
+                    Some(home) => {
+                        !disk.kept.is_empty() || needs_copy(&self.root.join(home), record)?
+                    }
                     None => false,
                 };
                 return Ok(ItemStep {
-                    save_copy: renamed || left,
+                    save_copy: renamed || replaced,
                     ..step(local_id, Action::Adopt)
                 });
             }
@@ -399,11 +419,25 @@ impl Library {
         })
     }
 
-    fn plan_delete(&self, record: &ReceivedSkill) -> Result<ItemStep> {
-        let folder = self.root.join(&record.path);
-        let save_copy = exists(&folder)?
-            && !scanned(&folder)?
-                .is_some_and(|disk| as_received(&disk, record) && disk.kept.is_empty());
+    /// `synced` and `deleted` are the steps that run before this one.
+    fn plan_delete(
+        &self,
+        record: &ReceivedSkill,
+        synced: &[ItemStep],
+        deleted: &[ItemStep],
+    ) -> Result<ItemStep> {
+        let key = path_key(&record.path);
+        let at = |step: &ItemStep| step.path.as_deref().map(path_key).unwrap_or_default();
+        let held =
+            skills_below(&self.skills, &record.path, &record.local_id).find(|(inner, skill)| {
+                let moves = synced.iter().any(|step| {
+                    step.action.syncs() && step.local_id == skill.id && !inside(&at(step), &key)
+                });
+                let goes = deleted.iter().any(|step| {
+                    step.action == Action::Delete && step.local_id == skill.id && at(step) == *inner
+                });
+                !moves && !goes
+            });
         let name = self
             .skills
             .iter()
@@ -414,9 +448,12 @@ impl Library {
             local_id: record.local_id.clone(),
             name: name.clone(),
             path: Some(record.path.clone()),
-            action: Action::Delete,
-            save_copy,
-            reason: None,
+            action: match held {
+                Some(_) => Action::Conflict,
+                None => Action::Delete,
+            },
+            save_copy: held.is_none() && needs_copy(&self.root.join(&record.path), Some(record))?,
+            reason: held.map(|(_, skill)| holds_reason(skill)),
         })
     }
 
@@ -566,12 +603,14 @@ impl Library {
         steps: &mut Vec<AgentStep>,
     ) -> Result<()> {
         let new = self.root.join(&entry.path);
-        let current = match record {
-            Some(r) if exists(&self.root.join(&r.path))? => self.root.join(&r.path),
-            _ => new.clone(),
+        let home = match record {
+            Some(_) => places(&self.root, &self.skills, local_id, record, entry)?.home,
+            None => None,
         };
         // A moved skill leaves its old agent folders for ones with its new name.
-        let renamed = record.is_some_and(|r| r.path != entry.path);
+        let renamed = record.is_some_and(|r| r.path != entry.path)
+            || home.as_ref().is_some_and(|home| *home != entry.path);
+        let current = home.map_or(new.clone(), |home| self.root.join(home));
         let recorded: &[SkillTargetRecord] = if renamed { &[] } else { &self.targets };
         let dir_name = sync_engine::target_dir_name(&new, &entry.name);
         let step = |agent: &str, path, action, save_copy| AgentStep {
@@ -741,6 +780,88 @@ impl Library {
                 && disk.links.is_empty()
         }))
     }
+}
+
+/// Every skill with a row, by the key of its path.
+pub(super) type SkillRows = Vec<(String, SkillRecord)>;
+
+pub(super) fn skills_by_path(store: &SkillStore) -> Result<SkillRows> {
+    let skills = store.get_all_skills()?.into_iter();
+    Ok(skills
+        .filter_map(|skill| {
+            let path = relative_skill_path(&skill.central_path).ok()?;
+            Some((path_key(&path), skill))
+        })
+        .collect())
+}
+
+/// The folders a skill has before it is synced, spelled as on disk.
+pub(super) struct Places {
+    /// Where it lives: its ignored files are the ones to keep.
+    pub home: Option<String>,
+    /// The received folder, if a stopped apply already moved the skill on.
+    pub left: Option<String>,
+}
+
+/// The row says where a skill lives, and the record only when that is missing.
+pub(super) fn places(
+    root: &Path,
+    rows: &SkillRows,
+    local_id: &str,
+    record: Option<&ReceivedSkill>,
+    entry: &SkillEntry,
+) -> Result<Places> {
+    let on_disk = |path: &str| match exists(&root.join(path))? {
+        true => occupant(root, path),
+        false => Ok(None),
+    };
+    let row = rows.iter().find(|(_, skill)| skill.id == local_id);
+    let row = row.and_then(|(_, skill)| relative_skill_path(&skill.central_path).ok());
+    let mut home = match row {
+        Some(path) => on_disk(&path)?,
+        None => None,
+    };
+    let received = record.map(|r| (path_key(&r.path), r)).filter(|(key, _)| {
+        let mut others = rows.iter().filter(|(_, skill)| skill.id != local_id);
+        !others.any(|(at, _)| at == key)
+    });
+    let mut left = None;
+    if let Some((key, record)) = received {
+        match &home {
+            None => home = on_disk(&record.path)?,
+            Some(home) if *home == entry.path => {
+                let home = path_key(home);
+                if home != key && !inside(&home, &key) && !inside(&key, &home) {
+                    left = on_disk(&record.path)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Places { home, left })
+}
+
+/// The other skills whose folders are inside the folder at `path`.
+pub(super) fn skills_below<'a>(
+    rows: &'a SkillRows,
+    path: &str,
+    local_id: &'a str,
+) -> impl Iterator<Item = &'a (String, SkillRecord)> {
+    let outer = path_key(path);
+    rows.iter()
+        .filter(move |(at, skill)| skill.id != local_id && inside(at, &outer))
+}
+
+pub(super) fn holds_reason(inner: &SkillRecord) -> String {
+    format!("its folder holds another skill, '{}'", inner.name)
+}
+
+/// Whether the folder holds anything that was not received.
+fn needs_copy(folder: &Path, record: Option<&ReceivedSkill>) -> Result<bool> {
+    Ok(exists(folder)?
+        && !scanned(folder)?.is_some_and(|disk| {
+            record.is_some_and(|r| as_received(&disk, r)) && disk.kept.is_empty()
+        }))
 }
 
 pub(super) fn as_received(disk: &Scan, record: &ReceivedSkill) -> bool {
@@ -1402,6 +1523,97 @@ mod tests {
                 ("removed", "alpha", &Remove, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_skill_moved_here_leaves_the_agent_folder_with_that_name() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        pair.on("replica", |store| {
+            let mut skill = store.get_all_skills().unwrap().remove(0);
+            let place = folder(&pair, "replica", "u");
+            fs::rename(&skill.central_path, &place).unwrap();
+            skill.central_path = place.to_string_lossy().into_owned();
+            skill.name = "u".to_string();
+            store.upsert_skill(&skill).unwrap();
+            crate::core::sync_metadata::write_all_from_db(store).unwrap();
+            deploy(store, &pair, "replica", "u", "alpha");
+        });
+        let agents = plan(&pair).agents;
+        let mut found: Vec<_> = agents
+            .iter()
+            .map(|step| (&step.action, step.path.clone().unwrap()))
+            .collect();
+        found.sort_by_key(|(_, path)| path.clone());
+        let alpha = pair.agent("replica", "alpha");
+        assert_eq!(
+            found,
+            [
+                (&AgentAction::Deploy, alpha.join("s")),
+                (&AgentAction::Remove, alpha.join("u")),
+            ]
+        );
+    }
+
+    #[test]
+    fn inner_folders_are_deleted_first_and_a_held_one_keeps_its_agents() {
+        for inner_received in [true, false] {
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            for name in ["s", "s/inner"] {
+                pair.skill("replica", name, &[("SKILL.md", name)]);
+            }
+            receive_as(&pair, "s", "a");
+            if inner_received {
+                receive_as(&pair, "s/inner", "b");
+            }
+            pair.on("replica", |store| {
+                deploy(store, &pair, "replica", "s", "alpha")
+            });
+            let plan = plan(&pair);
+            let steps: Vec<_> = plan
+                .skills
+                .iter()
+                .filter(|step| step.name != "other")
+                .map(|step| (step.name.as_str(), &step.action))
+                .collect();
+            if inner_received {
+                let both = [("s/inner", &Action::Delete), ("s", &Action::Delete)];
+                assert_eq!(steps, both);
+                assert_eq!(plan.agents.len(), 1);
+            } else {
+                assert_eq!(steps, [("s", &Action::Conflict)]);
+                assert!(plan.agents.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_left_by_a_stopped_move_is_saved_if_edited() {
+        for edited in [false, true] {
+            let pair = Pair::new();
+            pair.skill("source", "t", &[("SKILL.md", "s")]);
+            pair.skill("replica", "s", &[("SKILL.md", "s")]);
+            let id = pair.on("source", |store| id_of(store, "t")).unwrap();
+            receive_as(&pair, "s", &id);
+            pair.on("replica", |store| {
+                let mut skill = store.get_all_skills().unwrap().remove(0);
+                let place = folder(&pair, "replica", "t");
+                write(&place, "SKILL.md", "s");
+                skill.central_path = place.to_string_lossy().into_owned();
+                store.upsert_skill(&skill).unwrap();
+                crate::core::sync_metadata::write_all_from_db(store).unwrap();
+            });
+            if edited {
+                write(&folder(&pair, "replica", "s"), "SKILL.md", "mine");
+            }
+            let found = plan(&pair);
+            assert_eq!(outcomes(&found.skills, "t"), [(&Action::Adopt, edited)]);
+        }
     }
 
     #[test]
