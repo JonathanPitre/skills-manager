@@ -354,7 +354,13 @@ impl Run<'_> {
             if had_metadata {
                 write_metadata(self.store)?;
             } else {
-                fs::remove_dir_all(sync_metadata::metadata_dir())?;
+                // None of these were there. Another file in the folder stays.
+                let folder = sync_metadata::metadata_dir();
+                for name in ["skills", "scenarios", "schema.json"] {
+                    sync_engine::remove_target(&folder.join(name))?;
+                }
+                let _ = fs::remove_dir(folder.join("scenario-skills"));
+                let _ = fs::remove_dir(folder);
             }
         }
         done
@@ -2859,6 +2865,7 @@ mod tests {
             } else {
                 edit(&pair, "replica", "s", "SKILL.md", "mine");
             }
+            edit(&pair, "replica", ".skills-manager", "notes.txt", "mine");
             let new = pair.library("replica").join(".replica-work/new");
             let hooked = hook(move |at| {
                 if at == "first rename" {
@@ -2869,6 +2876,9 @@ mod tests {
             assert_eq!(report.failed.len(), 1);
             drop(hooked);
             assert_eq!(rows(&pair), []);
+            let metadata = files(&pair, ".skills-manager");
+            let notes = ("notes.txt".to_string(), "mine".to_string());
+            assert!(metadata.contains(&notes), "{metadata:?}");
             sync_with(&pair, &all());
             assert_eq!(files(&pair, "s"), owned(V1));
         }
