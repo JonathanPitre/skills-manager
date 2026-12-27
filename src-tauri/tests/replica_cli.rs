@@ -63,6 +63,15 @@ fn a_failed_item_makes_apply_fail_after_printing_the_report() {
     let mode = |mode| std::fs::set_permissions(path("locked"), PermissionsExt::from_mode(mode));
     mode(0o555).unwrap();
 
+    let preview = ok(
+        &replica,
+        &["replica", "apply", &path("package.zip"), "--dry-run"],
+    );
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["skills"][0]["action"], "add", "{preview}");
+    assert!(ok(&replica, &["replica", "status"])["source"].is_null());
+    assert_eq!(ok(&replica, &["skills", "list"]), serde_json::json!([]));
+
     let out = cli(&replica, &["replica", "apply", &path("package.zip")]);
     mode(0o755).unwrap();
     assert_eq!(out.status.code(), Some(1));

@@ -117,12 +117,13 @@ enum ReplicaCommand {
     /// Apply a package from `replicas pack`. Preview with --dry-run first
     ///
     /// The first apply makes this library a replica of the package's source.
-    /// Refused for another source's package, on the source itself, and for a
-    /// damaged package: exit 1, nothing changed.
+    /// Refused for another source's package, on the source itself, for a
+    /// damaged package, and for a --replace name that matches nothing in the
+    /// package: exit 1, nothing changed.
     ///
     /// Result: `dry_run`, `source`, `skills`, `presets`, `agents`, `saved_to`,
-    /// `git_paused` (Git sync and `git pull` are off), `failed` (`name`,
-    /// `message`). If `failed` is not empty the report is still printed, the
+    /// `git_paused` (true while Git sync and `git pull` are off), `failed`
+    /// (`name`, `message`). If `failed` is not empty the report is still printed, the
     /// other items stay applied, and the exit code is 1.
     ///
     /// `action` of a skill or preset: add, update, replace, delete (the source
@@ -131,8 +132,8 @@ enum ReplicaCommand {
     ///
     /// `agents` lists only what differs. `action`: deploy, remove, unavailable
     /// (agent missing or disabled here), blocked (the folder is left alone).
-    /// `source_id` is the incoming skill, `local_id` the skill concerned: the
-    /// same one, or a local skill that gives way to it.
+    /// `source_id` is that of the skill step it belongs to, `local_id` the
+    /// skill concerned: that one, or a local skill that gives way to it.
     ///
     /// `save_copy`: what is there is saved before it is touched, under
     /// `saved_to` (null when nothing was saved). Saved copies are never deleted.
@@ -141,24 +142,30 @@ enum ReplicaCommand {
         /// Report what would happen and change nothing
         #[arg(long)]
         dry_run: bool,
-        /// Overwrite this conflicting skill (name or path) or preset (name),
-        /// saving a copy first. Repeatable. The user's decision: ask first
+        /// Overwrite a conflict whose `reason` is "a different skill (or
+        /// preset) is already there", saving a copy first. NAME is a skill's
+        /// name or path, or a preset's name; a skill and a preset that share it
+        /// are both replaced. Other conflicts stay. Repeatable. The user's
+        /// decision: ask first
         #[arg(long, value_name = "NAME")]
         replace: Vec<String>,
-        /// Overwrite every conflict. The user's decision: ask first
+        /// --replace for every conflict it can overwrite; the others stay.
+        /// The user's decision: ask first
         #[arg(long, conflicts_with = "replace")]
         replace_all: bool,
     },
     /// Whether this library is a replica, and of what. Read-only
     ///
     /// Result: `protocol`, `source` (null if not a replica), `last_applied_at`
-    /// (Unix ms), `skills` (synced), `edited` (synced skills changed here),
-    /// `saved_copies`, `git_paused` (Git sync and `git pull` are off).
+    /// (Unix ms of the last apply that changed something), `skills` (number
+    /// synced), `edited` (names of synced skills changed here), `saved_copies`
+    /// (their folder, or null), `git_paused` (true while Git sync and `git
+    /// pull` are off).
     Status,
     /// Stop being a replica and allow Git sync again
     ///
-    /// Skills, presets, agent folders and saved copies stay. Refused if this is
-    /// not a replica. Result: `left`, `git_paused`, `failed`. A `failed` entry
+    /// Skills, presets, agent folders and saved copies stay, after finishing
+    /// what a stopped apply left. Refused if this is not a replica. Result: `left`, `git_paused`, `failed`. A `failed` entry
     /// (exit 1) is an agent folder that could not be put back: its message says
     /// where it was saved. The library has left all the same.
     Leave,
