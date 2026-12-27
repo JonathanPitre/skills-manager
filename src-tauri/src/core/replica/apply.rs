@@ -1499,9 +1499,32 @@ fn save(from: &Path, to: &Path) -> Result<PathBuf> {
 fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     let partial = unused(&to.with_extension("partial"))?;
     copy_tree(from, &partial)?;
+    // On a disk that ignores case, `Notes` and `notes` become one.
+    let same = entries(from)? == entries(&partial)?;
+    ensure!(
+        same,
+        "the copy is incomplete: do two names differ only in case?"
+    );
     fs::rename(&partial, to)?;
     reached("copied to another disk");
-    remove(from)
+    let mut rest = from.to_path_buf();
+    if from.starts_with(work_dir()) {
+        // As in `discard`: half of it must not be put back after a stop.
+        rest = unused(&work_dir().join("gone"))?;
+        fs::rename(from, &rest)?;
+    }
+    reached("removing");
+    remove(&rest)
+}
+
+/// How many files, folders and links `copy_tree` copies from `path`.
+fn entries(path: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in walkdir::WalkDir::new(path).follow_root_links(false) {
+        let kind = entry?.file_type();
+        count += usize::from(kind.is_file() || kind.is_dir() || kind.is_symlink());
+    }
+    Ok(count)
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -4948,6 +4971,21 @@ mod tests {
             tree(dir.path()),
             owned(&[("to/SKILL.md", "s"), ("to/a/b.md", "b")])
         );
+    }
+
+    #[test]
+    fn a_stop_after_a_save_to_another_disk_leaves_nothing_to_put_back() {
+        let pair = Pair::new();
+        pair.on("replica", |_| {
+            write(&work_dir(), "old/SKILL.md", "mine");
+            let copy = base(&pair).join("replica-saved/s");
+            let hooked = hook(|at| assert_ne!(at, "removing"));
+            let moved = || move_across_disks(&work_dir().join("old"), &copy);
+            assert!(catch_unwind(AssertUnwindSafe(moved)).is_err());
+            drop(hooked);
+            assert!(!work_dir().join("old").exists());
+            assert_eq!(tree(&copy), owned(&[("SKILL.md", "mine")]));
+        });
     }
 
     // `Notes.md` and `notes.md` are one file on a disk that ignores case.
