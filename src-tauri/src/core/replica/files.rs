@@ -65,19 +65,6 @@ impl IgnoreRules {
         Ok(rules)
     }
 
-    /// `files` maps relative paths to contents; only `.gitignore` files are read.
-    pub fn from_contents(files: &BTreeMap<String, Vec<u8>>) -> Result<Self> {
-        let mut rules = Self::default();
-        for (path, body) in files {
-            if let Some(folder) = path.strip_suffix(GITIGNORE) {
-                if folder.is_empty() || folder.ends_with('/') {
-                    rules.add(folder.to_string(), body)?;
-                }
-            }
-        }
-        Ok(rules)
-    }
-
     fn add(&mut self, folder: String, body: &[u8]) -> Result<()> {
         let mut builder = GitignoreBuilder::new("");
         let body = String::from_utf8_lossy(body);
@@ -296,20 +283,12 @@ mod tests {
     }
 
     #[test]
-    fn rules_from_contents_match_rules_from_the_folder() {
-        let entries = [
+    fn a_rule_applies_to_its_folder_and_below() {
+        let dir = skill(&[
             (".gitignore", "*.tmp\nlogs/\n"),
             ("sub/.gitignore", "!keep.tmp\n/only-here\n"),
-        ];
-        let dir = skill(&entries);
-        let from_dir = IgnoreRules::from_dir(dir.path()).unwrap();
-        let from_contents = IgnoreRules::from_contents(
-            &entries
-                .iter()
-                .map(|(path, body)| (path.to_string(), body.as_bytes().to_vec()))
-                .collect(),
-        )
-        .unwrap();
+        ]);
+        let rules = IgnoreRules::from_dir(dir.path()).unwrap();
         for (path, is_dir, ignored) in [
             ("a.tmp", false, true),
             ("keep.tmp", false, true),
@@ -322,12 +301,7 @@ mod tests {
             ("logs", false, false),
             ("logs/a.md", false, true),
         ] {
-            assert_eq!(from_dir.is_ignored(path, is_dir), ignored, "dir: {path}");
-            assert_eq!(
-                from_contents.is_ignored(path, is_dir),
-                ignored,
-                "contents: {path}"
-            );
+            assert_eq!(rules.is_ignored(path, is_dir), ignored, "{path}");
         }
     }
 
@@ -374,29 +348,20 @@ mod tests {
 
     #[test]
     fn a_gitignore_is_sent_even_when_a_rule_names_it() {
-        let entries = [
+        let dir = skill(&[
             (".gitignore", ".gitignore\nlogs/\n"),
             ("sub/.gitignore", "*\n"),
             ("logs/.gitignore", "!*\n"),
-        ];
-        let dir = skill(&entries);
+        ]);
         let s = scanned(dir.path());
         assert_eq!(keys(&s.files), [".gitignore", "sub/.gitignore"]);
         assert_eq!(s.kept, ["logs"]);
 
-        let sent: BTreeMap<_, _> = entries[..2]
-            .iter()
-            .map(|(path, body)| (path.to_string(), body.as_bytes().to_vec()))
-            .collect();
-        for rules in [
-            IgnoreRules::from_dir(dir.path()).unwrap(),
-            IgnoreRules::from_contents(&sent).unwrap(),
-        ] {
-            assert!(!rules.is_ignored(".gitignore", false));
-            assert!(!rules.is_ignored("sub/.gitignore", false));
-            assert!(rules.is_ignored("sub/other", false));
-            assert!(rules.is_ignored("logs/.gitignore", false));
-        }
+        let rules = IgnoreRules::from_dir(dir.path()).unwrap();
+        assert!(!rules.is_ignored(".gitignore", false));
+        assert!(!rules.is_ignored("sub/.gitignore", false));
+        assert!(rules.is_ignored("sub/other", false));
+        assert!(rules.is_ignored("logs/.gitignore", false));
     }
 
     #[cfg(unix)]

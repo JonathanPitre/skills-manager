@@ -102,6 +102,7 @@ enum ReplicasCommand {
     ///
     /// Result: `path`, `skills` and `presets` (counts), `skipped_links` (links
     /// that were not packed). Files a skill's .gitignore excludes stay here.
+    /// An existing file at OUT is overwritten.
     /// Refused on a replica and for an empty library.
     Pack { out: PathBuf },
 }
@@ -134,6 +135,8 @@ enum ReplicaCommand {
     /// `agents` lists only what differs. `action`: deploy, remove, unavailable
     /// (agent missing or disabled here), blocked (the folder is left alone; one
     /// that cannot be read has a `reason`, and the other agents go on).
+    /// `remove` drops only the record when the item there is not ours, or
+    /// another record still uses it.
     /// `source_id` is that of the skill step it belongs to, `local_id` the
     /// skill concerned: that one, or a local skill that gives way to it.
     ///

@@ -1409,6 +1409,8 @@ mod tests {
         assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Conflict, false)]);
     }
 
+    // Windows cannot have a file with that name.
+    #[cfg(unix)]
     #[test]
     fn an_unsupported_skill_is_skipped_and_never_deleted() {
         let pair = Pair::new();

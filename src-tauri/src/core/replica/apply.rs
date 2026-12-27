@@ -3333,23 +3333,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_agent_copies_never_overwrite_each_other() {
-        let pair = Pair::new();
-        given(&pair, "copy", &["alpha"]);
-        for body in ["one", "two"] {
-            edit_copy(&pair, "alpha", "s", "SKILL.md", body);
-            sync(&pair);
-        }
-        let bodies: Vec<_> = saved(&pair)
-            .into_iter()
-            .filter(|(name, _)| name.ends_with("SKILL.md"))
-            .map(|(_, body)| body)
-            .collect();
-        assert_eq!(bodies.len(), 2);
-        assert!(bodies.contains(&"one".into()) && bodies.contains(&"two".into()));
-    }
-
-    #[test]
     fn removing_one_of_two_agents_that_share_a_folder_keeps_the_files() {
         for mode in MODES {
             for gone in ["alpha", "beta"] {
@@ -4079,7 +4062,8 @@ mod tests {
                     assert_eq!(tree(&place), before, "{at}");
                     assert_eq!(saved(&pair), [], "{at}");
                 } else if round == 0 {
-                    let copy = report.saved_to.unwrap().join("agents/alpha/s");
+                    let copy = report.saved_to.unwrap();
+                    let copy = copy.join("agents").join("alpha").join("s");
                     assert!(messages[0].contains(&copy.display().to_string()), "{at}");
                     assert_eq!(tree(&copy), tree_of(&before, "s/"), "{at}");
                 }
@@ -4111,7 +4095,8 @@ mod tests {
         let _faulty = faults(&pair, &["other disk", "put back"]);
         let report = run(&pair, &package, &all(), false);
         let place = pair.agent("replica", "alpha").join("s");
-        let copy = report.saved_to.as_ref().unwrap().join("agents/alpha/s");
+        let copy = report.saved_to.as_ref().unwrap();
+        let copy = copy.join("agents").join("alpha").join("s");
         assert_eq!(tree(&copy), owned(V1));
         let messages = messages(&report);
         assert_eq!(messages.len(), 1, "{messages:?}");

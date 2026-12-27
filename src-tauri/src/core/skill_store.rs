@@ -117,6 +117,9 @@ impl SkillStore {
         // realistic write contention here.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // Tests need no disk flushes, which are slow on Windows.
+        #[cfg(test)]
+        conn.execute_batch("PRAGMA synchronous=OFF;")?;
 
         super::migrations::run_migrations(&conn)?;
 
