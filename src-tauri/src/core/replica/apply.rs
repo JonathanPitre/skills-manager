@@ -1543,6 +1543,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
     } else if kind.is_file() {
+        ensure!(!exists(to)?, "{} is already there", to.display());
         fs::copy(from, to)?;
     }
     Ok(())
@@ -4946,6 +4947,19 @@ mod tests {
         assert_eq!(
             tree(dir.path()),
             owned(&[("to/SKILL.md", "s"), ("to/a/b.md", "b")])
+        );
+    }
+
+    // `Notes.md` and `notes.md` are one file on a disk that ignores case.
+    #[test]
+    fn a_copy_never_writes_over_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "from/notes.md", "lower");
+        write(dir.path(), "to/notes.md", "upper");
+        assert!(copy_tree(&dir.path().join("from"), &dir.path().join("to")).is_err());
+        assert_eq!(
+            tree(dir.path()),
+            owned(&[("from/notes.md", "lower"), ("to/notes.md", "upper")])
         );
     }
 
