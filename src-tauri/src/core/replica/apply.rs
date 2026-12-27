@@ -1030,7 +1030,7 @@ impl Run<'_> {
         let replaces = match state {
             TargetState::Absent => false,
             TargetState::LinkToSource => copies,
-            _ => !current || (rows.is_empty() && !copies),
+            _ => !current || rows.is_empty(),
         };
         let own = self.store.get_targets_for_skill(&skill.local_id)?;
         let own = own.into_iter().find(|row| row.tool == step.agent);
@@ -1056,11 +1056,8 @@ impl Run<'_> {
             })?;
             reached("target row added");
         }
-        let intent = match real && !replaces && rows.is_empty() {
-            true => DeployIntent::AdoptExisting(target),
-            false => DeployIntent::Managed,
-        };
-        let done = sync_single_skill_to_tool(self.store, &skill.local_id, &step.agent, intent)
+        let managed = DeployIntent::Managed;
+        let done = sync_single_skill_to_tool(self.store, &skill.local_id, &step.agent, managed)
             .map_err(|err| anyhow!(err.to_string()))
             .and_then(|()| {
                 // A deploy that leaves a changed folder alone is no error to it.
@@ -1147,20 +1144,19 @@ fn check_links(from: &Path, place: &Path) -> Result<()> {
 /// Moves what is at `target` to `.replica-work/agent`, after noting where it
 /// was, and whether it holds anything that is neither in `source` nor `known`.
 fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) -> Result<()> {
-    let edited = match sync_engine::classify_target(target, Some(source))? {
+    let our_link = match sync_engine::classify_target(target, Some(source))? {
         TargetState::Absent => return Ok(()),
-        TargetState::LinkToSource => false,
+        TargetState::LinkToSource => true,
         // Ours, to a folder that the skill has left.
-        TargetState::ForeignLink => !fs::read_link(target)?.starts_with(central_repo::skills_dir()),
-        // A folder is read below, once nobody can edit it in its place.
-        TargetState::RealDir | TargetState::RealFile => true,
+        TargetState::ForeignLink => fs::read_link(target)?.starts_with(central_repo::skills_dir()),
+        TargetState::RealDir | TargetState::RealFile => false,
     };
     let mut aside = Aside {
         target: target.to_path_buf(),
         skill: step.skill.clone(),
         agent: step.agent.clone(),
         source: source.to_path_buf(),
-        edited,
+        edited: true,
     };
     let to = work_dir().join("agent");
     ensure!(!exists(&to)?, "{} is still there", to.display());
@@ -1177,12 +1173,17 @@ fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) 
         };
         moved.with_context(|| format!("cannot remove {}", target.display()))?;
     }
-    // One that cannot be read is saved as well.
-    if to.is_dir()
-        && !to.is_symlink()
-        && (sync_engine::copy_is_unedited(&to, source, &[]).unwrap_or(false)
-            || holds_only(&to, known, source))
-    {
+    // Read only now, when nobody can edit it in its place. One that cannot be
+    // read is saved as well.
+    let unedited = match to.is_symlink() {
+        true => our_link,
+        false => {
+            to.is_dir()
+                && (sync_engine::copy_is_unedited(&to, source, &[]).unwrap_or(false)
+                    || holds_only(&to, known, source))
+        }
+    };
+    if unedited {
         aside.edited = false;
         state::write_json(&work_dir().join("agent.json"), &aside)?;
     }
@@ -1272,6 +1273,8 @@ fn return_aside(folder: &Path, aside: &Aside, saved: &Path) -> Result<()> {
         // Not beside it first: an agent would read that as a skill.
         fault("put back")?;
         copy_tree(folder, target)?;
+        let same = contents(target)? == contents(folder)?;
+        ensure!(same, "the copy differs");
         discard(folder, &aside.copy(saved))?;
     }
     Ok(())
@@ -1507,7 +1510,7 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     copy_tree(from, &partial)?;
     reached("copied");
     // On a disk that ignores case, `Notes` and `notes` become one.
-    let same = contents(from)? == contents(&partial)?;
+    let same = contents(&partial)? == contents(from)?;
     ensure!(
         same,
         "the copy differs: a file changed, or two names differ only in case"
@@ -5014,22 +5017,39 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_just_before_an_agent_copy_is_set_aside_is_saved() {
-        for other_disk in [false, true] {
+    fn an_edit_just_before_an_agent_folder_is_set_aside_is_saved() {
+        for case in ["copy", "other disk", "taken over", "link"] {
             let pair = Pair::new();
-            given(&pair, "copy", &["alpha"]);
-            edit(&pair, "source", "s", "SKILL.md", "v2");
+            let dir = pair.agent("replica", "alpha").join("s");
+            match case {
+                "taken over" => {
+                    setting(&pair, "sync_mode", "copy");
+                    let id = pair.skill("source", "s", V1);
+                    give(&pair, "source", &id, "alpha");
+                    V1.iter().for_each(|(name, body)| write(&dir, name, body));
+                }
+                "link" => {
+                    let id = given(&pair, "symlink", &["alpha"]);
+                    take(&pair, "source", &id, "alpha");
+                }
+                _ => {
+                    given(&pair, "copy", &["alpha"]);
+                    edit(&pair, "source", "s", "SKILL.md", "v2");
+                }
+            }
             let package = pair.package();
-            let file = pair.agent("replica", "alpha").join("s/SKILL.md");
-            FAULTS.with(|now| now.borrow_mut().extend(other_disk.then_some("other disk")));
+            let other_disk = (case == "other disk").then_some(case);
+            FAULTS.with(|now| now.borrow_mut().extend(other_disk));
             let _faulty = Faulty;
             let _hooked = hook(move |at| {
                 if at == "agent folder noted" {
-                    fs::write(&file, "mine").unwrap();
+                    sync_engine::remove_target(&dir).unwrap();
+                    write(&dir, "SKILL.md", "mine");
                 }
             });
             run(&pair, &package, &all(), false);
-            assert!(saved(&pair).iter().any(|(_, body)| body == "mine"));
+            let kept = saved(&pair).iter().any(|(_, body)| body == "mine");
+            assert!(kept, "{case}");
         }
     }
 
