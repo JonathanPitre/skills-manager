@@ -118,15 +118,10 @@ fn apply_locked(
     package: &Package,
     replace: &ReplaceChoice,
 ) -> Result<ApplyReport> {
-    let now = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
-    let saved = unused(&central_repo::base_dir().join("replica-saved").join(now))?;
+    let saved = new_saved_dir()?;
     let interrupted = exists(&work_dir())?;
     let mut failed = Vec::new();
-    if interrupted {
-        failed.extend(recover(&saved)?);
-        // The launch dropped the row of a skill whose folder was missing.
-        sync_metadata::reindex_from_metadata_unlocked(store)?;
-    }
+    failed.extend(finish_stopped(store, &saved)?);
     let plan = plan::build(store, package, replace)?;
 
     // Written first, so that even an interrupted first apply pauses Git.
@@ -334,7 +329,7 @@ impl Run<'_> {
         // folder can look like either.
         let rows = skills_by_path(self.store)?;
         let there = occupant(&self.root, &entry.path)?;
-        let Places { home, left } = places(&self.root, &rows, &step.local_id, record, entry)?;
+        let Places { home, left } = places(&self.root, &rows, &step.local_id, record, &entry.path)?;
         let below = |inner: &str, outer: &str| inside(&path_key(inner), &path_key(outer));
         let (old, left) = match (there.clone(), home.clone()) {
             (None, home) => (home, None),
@@ -1181,6 +1176,29 @@ fn put_back(err: anyhow::Error, saved: &Path) -> Result<anyhow::Error> {
         Some(lost) => anyhow!("{err:#}; {}", lost.message),
         None => err,
     })
+}
+
+/// Where every saved copy goes.
+pub(super) fn saved_root() -> PathBuf {
+    central_repo::base_dir().join("replica-saved")
+}
+
+/// A folder of its own for what one run saves. Nothing creates it until then.
+pub(super) fn new_saved_dir() -> Result<PathBuf> {
+    let now = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
+    unused(&saved_root().join(now))
+}
+
+/// Finishes what a stopped apply left behind, if it left anything. Returns the
+/// agent folder that could not be put back.
+pub(super) fn finish_stopped(store: &SkillStore, saved: &Path) -> Result<Option<Failure>> {
+    if !exists(&work_dir())? {
+        return Ok(None);
+    }
+    let lost = recover(saved)?;
+    // The launch dropped the row of a skill whose folder was missing.
+    sync_metadata::reindex_from_metadata_unlocked(store)?;
+    Ok(lost)
 }
 
 /// Puts back or saves the folders a stopped apply left in `.replica-work`.
@@ -3802,6 +3820,44 @@ mod tests {
         }
         assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v2");
         assert!(sync(&pair).plan.agents.is_empty());
+    }
+
+    #[test]
+    fn leaving_finishes_a_stopped_apply_first() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        sync(&pair);
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        stop_at(&pair, &pair.package(), "first rename");
+        pair.on("replica", |store| {
+            assert!(state::leave(store).unwrap().is_none());
+            assert!(!work_dir().exists());
+            assert_eq!(tree(&central_repo::skills_dir().join("s")), owned(V1));
+            // The row that the launch dropped, or the next metadata write would
+            // forget the skill.
+            assert_eq!(store.get_all_skills().unwrap().len(), 1);
+            assert!(!state::is_replica());
+        });
+    }
+
+    #[test]
+    fn leaving_returns_the_agent_copy_it_cannot_put_back() {
+        let pair = Pair::new();
+        given(&pair, "copy", &["alpha"]);
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        stop_at(&pair, &pair.package(), "agent folder set aside");
+        let _faulty = faults(&pair, &["other disk", "put back"]);
+        pair.on("replica", |store| {
+            let lost = state::leave(store).unwrap().unwrap();
+            assert_eq!(lost.name, "s");
+            assert!(lost.message.contains("cannot put back"), "{}", lost.message);
+            assert!(!state::is_replica());
+        });
+        let found = saved(&pair);
+        assert!(
+            found.contains(&("agents/alpha/s/SKILL.md".into(), "v1".into())),
+            "{found:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -315,7 +315,8 @@ impl Library {
         let local_id = own
             .or(there.map(|(_, skill)| skill.id.as_str()))
             .unwrap_or(&entry.id);
-        let Places { home, left } = places(&self.root, &self.skills, local_id, record, entry)?;
+        let Places { home, left } =
+            places(&self.root, &self.skills, local_id, record, &entry.path)?;
         for folder in home.iter().chain(&left) {
             let mut held = skills_below(&self.skills, folder, local_id);
             if let Some((_, skill)) = held.find(|(at, _)| *at != key) {
@@ -609,7 +610,7 @@ impl Library {
     ) -> Result<()> {
         let new = self.root.join(&entry.path);
         let home = match record {
-            Some(_) => places(&self.root, &self.skills, local_id, record, entry)?.home,
+            Some(_) => places(&self.root, &self.skills, local_id, record, &entry.path)?.home,
             None => None,
         };
         // A moved skill leaves its old agent folders for ones with its new name.
@@ -818,7 +819,7 @@ pub(super) fn places(
     rows: &SkillRows,
     local_id: &str,
     record: Option<&ReceivedSkill>,
-    entry: &SkillEntry,
+    incoming: &str, // the path the package gives it
 ) -> Result<Places> {
     let on_disk = |path: &str| match exists(&root.join(path))? {
         true => occupant(root, path),
@@ -838,7 +839,7 @@ pub(super) fn places(
     if let Some((key, record)) = received {
         match &home {
             None => home = on_disk(&record.path)?,
-            Some(home) if *home == entry.path => {
+            Some(home) if home == incoming => {
                 let home = path_key(home);
                 if home != key && !inside(&home, &key) && !inside(&key, &home) {
                     left = on_disk(&record.path)?;
