@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillStore, SkillTar
 use crate::core::sync_engine::{self, TargetState};
 use crate::core::sync_metadata::{self, path_key, relative_skill_path, SkillMetaFile};
 use crate::core::{central_repo, content_hash, file_watcher, skill_metadata};
+
+/// The system's error for a rename to another disk.
+const OTHER_DISK: i32 = if cfg!(windows) { 17 } else { 18 };
 
 #[derive(Serialize)]
 pub struct Failure {
@@ -54,9 +58,18 @@ struct Journal {
 #[derive(Serialize, Deserialize)]
 struct Aside {
     target: PathBuf,
+    skill: String,
     agent: String,
     source: PathBuf,
     edited: bool,
+}
+
+impl Aside {
+    /// Where a copy of it goes in the folder `saved`.
+    fn copy(&self, saved: &Path) -> PathBuf {
+        let name = self.target.file_name().unwrap_or_default();
+        saved.join("agents").join(&self.agent).join(name)
+    }
 }
 
 pub fn apply(
@@ -108,8 +121,9 @@ fn apply_locked(
     let now = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
     let saved = unused(&central_repo::base_dir().join("replica-saved").join(now))?;
     let interrupted = exists(&work_dir())?;
+    let mut failed = Vec::new();
     if interrupted {
-        recover(&saved)?;
+        failed.extend(recover(&saved)?);
         // The launch dropped the row of a skill whose folder was missing.
         sync_metadata::reindex_from_metadata_unlocked(store)?;
     }
@@ -134,7 +148,7 @@ fn apply_locked(
         saved,
         undeployed: RefCell::default(),
     };
-    let failed = run.all(&plan)?;
+    failed.extend(run.all(&plan)?);
 
     let changed = |step: &ItemStep| step.action == Action::Delete || step.action.syncs();
     let agents_changed =
@@ -180,11 +194,13 @@ struct Synced {
 }
 
 impl Run<'_> {
-    /// Failing items are skipped and returned. An error means that a folder
-    /// could not be put back, so nothing more may be touched.
+    /// Failing items are skipped and returned. An error means that a skill's
+    /// folder could not be put back, or an agent's not even saved, so nothing
+    /// more may be touched.
     fn all(&self, plan: &Plan) -> Result<Vec<Failure>> {
         let manifest = &self.package.manifest;
         let mut failed = Vec::new();
+        let mut lost = Vec::new();
         let mut note = |name: &str, err: anyhow::Error| {
             failed.push(Failure {
                 name: name.to_string(),
@@ -211,7 +227,8 @@ impl Run<'_> {
                 (_, Some(entry)) => self.sync_skill(entry, step, &agents).map(Some),
                 (_, None) => continue,
             };
-            recover(&self.saved).with_context(|| format!("cannot put back '{}'", step.name))?;
+            let left = recover(&self.saved);
+            lost.extend(left.with_context(|| format!("cannot put back '{}'", step.name))?);
             match done {
                 Ok(None) => {}
                 Ok(Some(done)) => {
@@ -240,9 +257,11 @@ impl Run<'_> {
                 continue;
             }
             if let Err(err) = self.deploy(agent, entry, step, &done.known) {
+                let err = put_back(err, &self.saved)?;
                 note(&agent.skill, err.context(agent.agent.clone()));
             }
-            recover(&self.saved).with_context(|| format!("cannot put back '{}'", agent.skill))?;
+            let left = recover(&self.saved);
+            lost.extend(left.with_context(|| format!("cannot put back '{}'", agent.skill))?);
         }
 
         let mut records = Vec::new();
@@ -265,6 +284,7 @@ impl Run<'_> {
         for (step, record) in records {
             self.write_record("presets", &step.source_id, &step.local_id, record.as_ref())?;
         }
+        failed.extend(lost);
         Ok(failed)
     }
 
@@ -379,7 +399,7 @@ impl Run<'_> {
                 }
                 // An agent keeps what it has unless the new copy can be made.
                 let left = match deploys(&agent.agent) && self.copies(&agent.agent)? {
-                    true => try_copy(&new),
+                    true => check_links(&new, &fs::canonicalize(&self.root)?.join(&entry.path)),
                     false => Ok(()),
                 };
                 let left = left.and_then(|()| self.leave(agent, &source, &synced.known));
@@ -549,7 +569,7 @@ impl Run<'_> {
         if known && fs::remove_dir_all(&old).is_ok() {
             return Ok(());
         }
-        save(&old, &self.saved.join("skills").join(path))
+        save(&old, &self.saved.join("skills").join(path)).map(drop)
     }
 
     fn delete_skill(&self, step: &ItemStep, agents: &[&AgentStep]) -> Result<()> {
@@ -820,11 +840,26 @@ impl Run<'_> {
     }
 
     /// Undeploys the skill of `step` from its agent, if it is recorded there.
+    /// The folder goes before its row, so that a stop in between is seen. It
+    /// stays while another row uses it, or if it is not what the row recorded.
     fn leave(&self, step: &AgentStep, source: &Path, known: &[FileMap]) -> Result<()> {
-        match self.recorded(step)? {
-            Some(row) => self.undeploy(&row, source, known),
-            None => Ok(()),
+        let Some(row) = self.recorded(step)? else {
+            return Ok(());
+        };
+        let target = Path::new(&row.target_path);
+        if self.rows_at(target)?.len() == 1
+            && sync_engine::matches_recorded_deployment(target, &row.mode)?
+            && !sync_engine::is_library_dir(target, &row.mode, Some(source))?
+        {
+            let done = set_aside(step, target, source, known);
+            if let Err(err) = done.and_then(|()| finish_aside(&self.saved)) {
+                return Err(put_back(err, &self.saved)?);
+            }
         }
+        self.store.delete_target(&row.skill_id, &row.tool)?;
+        self.undeployed.borrow_mut().push(row);
+        reached("target row removed");
+        Ok(())
     }
 
     /// Tells the next plan that this deployment still has to go: by then the
@@ -842,26 +877,6 @@ impl Run<'_> {
         let mode = self.store.get_setting("sync_mode")?;
         let mode = sync_engine::sync_mode_for_tool(agent, mode.as_deref());
         Ok(mode.as_str() == "copy")
-    }
-
-    /// The folder goes before its row, so that a stop in between is seen. It
-    /// stays while another row uses it, or if it is not what the row recorded.
-    fn undeploy(&self, row: &SkillTargetRecord, source: &Path, known: &[FileMap]) -> Result<()> {
-        let target = Path::new(&row.target_path);
-        if self.rows_at(target)?.len() == 1
-            && sync_engine::matches_recorded_deployment(target, &row.mode)?
-            && !sync_engine::is_library_dir(target, &row.mode, Some(source))?
-        {
-            let done = set_aside(&row.tool, target, source, known);
-            if let Err(err) = done.and_then(|()| finish_aside(&self.saved)) {
-                settle(&self.saved)?;
-                return Err(err);
-            }
-        }
-        self.store.delete_target(&row.skill_id, &row.tool)?;
-        self.undeployed.borrow_mut().push(row.clone());
-        reached("target row removed");
-        Ok(())
     }
 
     /// Gives a skill whose step failed its deployments back, also to an agent
@@ -923,14 +938,14 @@ impl Run<'_> {
         let copies = self.copies(&step.agent)?;
         let replaces = match state {
             TargetState::Absent => false,
-            TargetState::LinkToSource => copies && rows.iter().all(|row| row.tool == step.agent),
+            TargetState::LinkToSource => copies,
             _ => !current || (rows.is_empty() && !copies),
         };
         let own = self.store.get_targets_for_skill(&skill.local_id)?;
         let own = own.into_iter().find(|row| row.tool == step.agent);
         // Kept until the new one is there; `recover` puts it back or drops it.
         if replaces {
-            set_aside(&step.agent, target, &source, known)?;
+            set_aside(step, target, &source, known)?;
         }
         // Recorded first, or a copy that a stop left half-written would pass
         // for a folder of the user's.
@@ -999,18 +1014,44 @@ fn deployed_from(target: &Path, source: &Path) -> bool {
     }
 }
 
-/// Fails if no copy can be made of the skill folder `from`.
-fn try_copy(from: &Path) -> Result<()> {
-    let trial = work_dir().join("trial");
-    fs::create_dir_all(work_dir())?;
-    let policy = sync_engine::ReplacePolicy::NoClobber;
-    sync_engine::sync_skill(from, &trial, sync_engine::SyncMode::Copy, policy)?;
-    sync_engine::remove_target(&trial)
+/// Fails if the skill folder `from` holds a link that will lead to no file once
+/// the folder is at `place`: no copy could be made of it there.
+fn check_links(from: &Path, place: &Path) -> Result<()> {
+    let folders = walkdir::WalkDir::new(from).into_iter();
+    // A copy leaves these out.
+    for entry in folders.filter_entry(|e| !(e.file_type().is_dir() && e.file_name() == ".git")) {
+        let entry = entry?;
+        let mut at = entry.path().to_path_buf();
+        // As many links in a row as Linux follows.
+        for _ in 0..40 {
+            let Ok(to) = fs::read_link(&at) else { break };
+            let link = at
+                .strip_prefix(from)
+                .map_or(at.clone(), |at| place.join(at));
+            let mut end = PathBuf::new();
+            for part in link.parent().unwrap_or(&link).join(to).components() {
+                match part {
+                    Component::ParentDir => drop(end.pop()),
+                    part => end.push(part),
+                }
+            }
+            at = end
+                .strip_prefix(place)
+                .map_or(end.clone(), |end| from.join(end));
+        }
+        let file = fs::metadata(&at).is_ok_and(|at| at.is_file());
+        let shown = entry.path().strip_prefix(from)?.display();
+        ensure!(
+            file || !entry.path_is_symlink(),
+            "the link {shown} leads to no file"
+        );
+    }
+    Ok(())
 }
 
 /// Moves what is at `target` to `.replica-work/agent`, after noting where it
 /// was, and whether it holds anything that is neither in `source` nor `known`.
-fn set_aside(agent: &str, target: &Path, source: &Path, known: &[FileMap]) -> Result<()> {
+fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) -> Result<()> {
     let edited = match sync_engine::classify_target(target, Some(source))? {
         TargetState::Absent => return Ok(()),
         TargetState::LinkToSource => false,
@@ -1025,7 +1066,8 @@ fn set_aside(agent: &str, target: &Path, source: &Path, known: &[FileMap]) -> Re
     };
     let aside = Aside {
         target: target.to_path_buf(),
-        agent: agent.to_string(),
+        skill: step.skill.clone(),
+        agent: step.agent.clone(),
         source: source.to_path_buf(),
         edited,
     };
@@ -1033,10 +1075,10 @@ fn set_aside(agent: &str, target: &Path, source: &Path, known: &[FileMap]) -> Re
     ensure!(!exists(&to)?, "{} is still there", to.display());
     file_watcher::mute_self_writes(target);
     state::write_json(&work_dir().join("agent.json"), &aside)?;
-    if let Err(err) = fs::rename(target, &to) {
+    if let Err(err) = fault("other disk").and_then(|()| fs::rename(target, &to)) {
         let parent = target.parent().context("agent folder has no parent")?;
         // Only then is a copy worth it, and only if the original can go.
-        let other_disk = err.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 });
+        let other_disk = err.raw_os_error() == Some(OTHER_DISK);
         let moved = match other_disk && tempfile::tempfile_in(parent).is_ok() {
             true => move_across_disks(target, &to),
             false => Err(err.into()),
@@ -1053,19 +1095,11 @@ fn finish_aside(saved: &Path) -> Result<()> {
     let note = work_dir().join("agent.json");
     if exists(&folder)? {
         let aside: Aside = serde_json::from_slice(&fs::read(&note)?)?;
-        let name = aside.target.file_name();
-        let name = name.context("agent folder has no name")?;
-        let copy = saved.join("agents").join(&aside.agent).join(name);
         if aside.edited {
-            save(&folder, &copy)?;
+            save(&folder, &aside.copy(saved))?;
             reached("agent copy saved");
         } else {
-            // Renamed first: half of it must not be put back after a stop.
-            let gone = unused(&work_dir().join("gone"))?;
-            fs::rename(&folder, &gone)?;
-            if sync_engine::remove_target(&gone).is_err() {
-                save(&gone, &copy)?;
-            }
+            discard(&folder, &aside.copy(saved))?;
         }
     }
     if exists(&note)? {
@@ -1075,46 +1109,85 @@ fn finish_aside(saved: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Finishes with an agent folder that was set aside: it goes if the new one is
-/// there, and is put back if not.
-fn settle(saved: &Path) -> Result<()> {
-    let folder = work_dir().join("agent");
-    if !exists(&folder)? {
-        return Ok(());
-    }
-    let note = fs::read(work_dir().join("agent.json")).ok();
-    let Some(aside) = note.and_then(|body| serde_json::from_slice::<Aside>(&body).ok()) else {
-        return save(&folder, &saved.join("agents").join("unknown"));
-    };
-    let target = &aside.target;
-    if deployed_from(target, &aside.source) {
-        return finish_aside(saved);
-    }
-    file_watcher::mute_self_writes(target);
-    if exists(target)? {
-        // What a stop left of our own copying, or something new.
-        if same_tree(target, &folder) || same_tree(target, &aside.source) {
-            sync_engine::remove_target(target)?;
-        } else {
-            let name = target.file_name().context("agent folder has no name")?;
-            save(target, &saved.join("agents").join(&aside.agent).join(name))?;
-        }
-    }
-    let parent = target.parent().context("agent folder has no parent")?;
-    fs::create_dir_all(parent)?;
-    if fs::rename(&folder, target).is_err() {
-        // Not beside it first: an agent would read that as a skill.
-        copy_tree(&folder, target)
-            .with_context(|| format!("cannot put back {}", target.display()))?;
-        fs::rename(&folder, unused(&work_dir().join("gone"))?)?;
+/// Deletes `folder`, or saves what cannot be deleted of it as `copy`.
+fn discard(folder: &Path, copy: &Path) -> Result<()> {
+    // Renamed first: half of it must not be put back after a stop.
+    let gone = unused(&work_dir().join("gone"))?;
+    fs::rename(folder, &gone)?;
+    if sync_engine::remove_target(&gone).is_err() {
+        save(&gone, copy)?;
     }
     Ok(())
 }
 
+/// Finishes with an agent folder that was set aside: it goes if the new one is
+/// there, and is put back if not. One that cannot be put back is saved, and
+/// returned as a failure. An error means that it could not be saved either.
+fn settle(saved: &Path) -> Result<Option<Failure>> {
+    let folder = work_dir().join("agent");
+    if !exists(&folder)? {
+        return Ok(None);
+    }
+    let note = fs::read(work_dir().join("agent.json")).ok();
+    let Some(aside) = note.and_then(|body| serde_json::from_slice::<Aside>(&body).ok()) else {
+        save(&folder, &saved.join("agents").join("unknown"))?;
+        return Ok(None);
+    };
+    if deployed_from(&aside.target, &aside.source) {
+        finish_aside(saved)?;
+        return Ok(None);
+    }
+    let Err(err) = return_aside(&folder, &aside, saved) else {
+        return Ok(None);
+    };
+    let copy = save(&folder, &aside.copy(saved))?;
+    let (agent, target, copy) = (&aside.agent, aside.target.display(), copy.display());
+    Ok(Some(Failure {
+        message: format!("{agent}: cannot put back {target}: {err:#}; it was saved to {copy}"),
+        name: aside.skill,
+    }))
+}
+
+/// Moves the agent folder that was set aside back to its place.
+fn return_aside(folder: &Path, aside: &Aside, saved: &Path) -> Result<()> {
+    let target = &aside.target;
+    file_watcher::mute_self_writes(target);
+    // The rest of a folder that could not be removed whole is only added to.
+    if exists(target)? && !same_tree(target, folder) {
+        // What a stop left of our own copying, or something new.
+        if same_tree(target, &aside.source) {
+            remove(target)?;
+        } else {
+            save(target, &aside.copy(saved))?;
+        }
+    }
+    let parent = target.parent().context("agent folder has no parent")?;
+    fs::create_dir_all(parent)?;
+    if fault("other disk")
+        .and_then(|()| fs::rename(folder, target))
+        .is_err()
+    {
+        // Not beside it first: an agent would read that as a skill.
+        fault("put back")?;
+        copy_tree(folder, target)?;
+        discard(folder, &aside.copy(saved))?;
+    }
+    Ok(())
+}
+
+/// Settles after `err`, and adds to it what could not be put back.
+fn put_back(err: anyhow::Error, saved: &Path) -> Result<anyhow::Error> {
+    Ok(match settle(saved)? {
+        Some(lost) => anyhow!("{err:#}; {}", lost.message),
+        None => err,
+    })
+}
+
 /// Puts back or saves the folders a stopped apply left in `.replica-work`.
-/// Never deletes one that holds anything of the user's.
-pub(super) fn recover(saved: &Path) -> Result<()> {
-    settle(saved)?;
+/// Never deletes one that holds anything of the user's. Returns the agent folder
+/// that could not be put back.
+pub(super) fn recover(saved: &Path) -> Result<Option<Failure>> {
+    let lost = settle(saved)?;
     let work = work_dir();
     let old = work.join("old");
     let note = work.join("journal.json");
@@ -1124,7 +1197,7 @@ pub(super) fn recover(saved: &Path) -> Result<()> {
         .and_then(|body| serde_json::from_slice(&body).ok());
     match &journal {
         Some(journal) => recover_folder(&work, journal, saved)?,
-        None if exists(&old)? => save(&old, &saved.join("skills").join("unknown"))?,
+        None if exists(&old)? => drop(save(&old, &saved.join("skills").join("unknown"))?),
         None => {}
     }
     if exists(&work)? {
@@ -1134,7 +1207,7 @@ pub(super) fn recover(saved: &Path) -> Result<()> {
         }
         fs::remove_dir_all(&work).with_context(|| format!("cannot remove {}", work.display()))?;
     }
-    Ok(())
+    Ok(lost)
 }
 
 fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
@@ -1162,7 +1235,7 @@ fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
                 .with_context(|| format!("cannot put back {}", was.display()));
         }
     }
-    save(&old, &saved.join("skills").join(&journal.old))
+    save(&old, &saved.join("skills").join(&journal.old)).map(drop)
 }
 
 /// Tells the metadata that the skill moved from the old folder to `new`.
@@ -1228,15 +1301,15 @@ fn unused(path: &Path) -> Result<PathBuf> {
     Ok(free)
 }
 
-/// Moves `from` to `to`, or beside it if something is there.
-fn save(from: &Path, to: &Path) -> Result<()> {
+/// Moves `from` to `to`, or beside it if something is there. Returns where.
+fn save(from: &Path, to: &Path) -> Result<PathBuf> {
     let to = unused(to)?;
     let parent = to.parent().context("saved copy has no folder")?;
     fs::create_dir_all(parent).with_context(|| format!("cannot write {}", parent.display()))?;
-    if fs::rename(from, &to).is_ok() {
-        return Ok(());
+    if fs::rename(from, &to).is_err() {
+        move_across_disks(from, &to).with_context(|| format!("cannot save {}", to.display()))?;
     }
-    move_across_disks(from, &to).with_context(|| format!("cannot save {}", to.display()))
+    Ok(to)
 }
 
 /// `to` appears only once the copy is whole.
@@ -1244,12 +1317,13 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     let partial = unused(&to.with_extension("partial"))?;
     copy_tree(from, &partial)?;
     fs::rename(&partial, to)?;
-    if fs::symlink_metadata(from)?.is_dir() {
-        fs::remove_dir_all(from)?;
-    } else {
-        fs::remove_file(from)?;
-    }
-    Ok(())
+    reached("copied to another disk");
+    remove(from)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    fault("remove")?;
+    sync_engine::remove_target(path)
 }
 
 /// Creates `to` with the permissions of `from`, before anything private goes in.
@@ -1267,8 +1341,12 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies links as links. Skips sockets and pipes: reading one would hang.
+/// Copies links as links, and only what `to` does not have yet. Skips sockets
+/// and pipes: reading one would hang.
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    if same_tree(from, to) {
+        return Ok(());
+    }
     let kind = fs::symlink_metadata(from)?.file_type();
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
@@ -1355,6 +1433,25 @@ type Hook = Box<dyn FnMut(&str)>;
 thread_local! {
     /// Called at each point where a test can stop an apply or step in.
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What fails as if the agent folder were on another disk, or stuck there.
+    static FAULTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn fault(what: &str) -> io::Result<()> {
+    match FAULTS.with(|faults| faults.borrow().contains(&what)) {
+        true => Err(io::Error::from_raw_os_error(OTHER_DISK)),
+        false => Ok(()),
+    }
+}
+
+#[cfg(not(test))]
+fn fault(_: &str) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3611,6 +3708,190 @@ mod tests {
         assert!(saved(&pair).contains(&copy));
     }
 
+    /// Lets `faults` happen until the result is dropped. A folder that cannot
+    /// be removed has lost its SKILL.md by then.
+    fn faults(pair: &Pair, faults: &[&'static str]) -> (Hooked, Faulty) {
+        let file = pair.agent("replica", "alpha").join("s/SKILL.md");
+        let stuck = faults.contains(&"remove");
+        FAULTS.with(|now| *now.borrow_mut() = faults.to_vec());
+        let hooked = hook(move |at| {
+            if stuck && at == "copied to another disk" {
+                let _ = fs::remove_file(&file);
+            }
+        });
+        (hooked, Faulty)
+    }
+
+    struct Faulty;
+
+    impl Drop for Faulty {
+        fn drop(&mut self) {
+            FAULTS.with(|now| now.borrow_mut().clear());
+        }
+    }
+
+    #[test]
+    fn a_stuck_agent_folder_on_another_disk_fails_alone() {
+        for (lost, edited) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("lost: {lost}, edited: {edited}");
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            let id = given(&pair, "copy", &["alpha"]);
+            if edited {
+                edit_copy(&pair, "alpha", "s", "SKILL.md", "mine");
+            }
+            edit(&pair, "source", "s", "SKILL.md", "v2");
+            let package = pair.package();
+            let place = pair.agent("replica", "alpha");
+            let before = tree(&place);
+            let mut kinds = vec!["other disk", "remove"];
+            kinds.extend(lost.then_some("put back"));
+            let faulty = faults(&pair, &kinds);
+            for round in 0..3 {
+                edit(&pair, "source", "other", "SKILL.md", &format!("o{round}"));
+                let report = run(&pair, &pair.package(), &all(), false);
+                let messages = messages(&report);
+                assert_eq!(messages.len(), 1, "{at}: {messages:?}");
+                let stuck = format!("s: alpha: cannot remove {}", place.join("s").display());
+                assert!(messages[0].starts_with(&stuck), "{at}: {messages:?}");
+                assert_eq!(files(&pair, "other")[0].1, format!("o{round}"), "{at}");
+                assert!(!pair.library("replica").join(".replica-work").exists());
+                if !lost {
+                    assert_eq!(tree(&place), before, "{at}");
+                    assert_eq!(saved(&pair), [], "{at}");
+                } else if round == 0 {
+                    let copy = report.saved_to.unwrap().join("agents/alpha/s");
+                    assert!(messages[0].contains(&copy.display().to_string()), "{at}");
+                    assert_eq!(tree(&copy), tree_of(&before, "s/"), "{at}");
+                }
+            }
+            drop(faulty);
+            assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+            assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v2", "{at}");
+            assert_eq!(targets(&pair), [target(&id, "alpha", "copy")], "{at}");
+            let copy = ("agents/alpha/s/SKILL.md".to_string(), "mine".to_string());
+            assert_eq!(saved(&pair).contains(&copy), edited, "{at}");
+        }
+    }
+
+    /// The files of `tree` below `folder`.
+    fn tree_of(tree: &[(String, String)], folder: &str) -> Vec<(String, String)> {
+        let below = tree.iter();
+        below
+            .filter_map(|(name, body)| Some((name.strip_prefix(folder)?.to_string(), body.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn a_stopped_apply_that_cannot_put_a_copy_back_goes_on() {
+        let pair = Pair::new();
+        given(&pair, "copy", &["alpha"]);
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        let package = pair.package();
+        stop_at(&pair, &package, "agent folder set aside");
+        let _faulty = faults(&pair, &["other disk", "put back"]);
+        let report = run(&pair, &package, &all(), false);
+        let place = pair.agent("replica", "alpha").join("s");
+        let copy = report.saved_to.as_ref().unwrap().join("agents/alpha/s");
+        assert_eq!(tree(&copy), owned(V1));
+        let messages = messages(&report);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("s: alpha: "), "{messages:?}");
+        for path in [&place, &copy] {
+            assert!(messages[0].contains(&path.display().to_string()));
+        }
+        assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v2");
+        assert!(sync(&pair).plan.agents.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_only_folder_in_a_copy_on_another_disk_fails_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let disk = tempfile::tempdir_in("/dev/shm").unwrap();
+        let pair = Pair::new();
+        let id = given(&pair, "copy", &["alpha"]);
+        edit(&pair, "source", "s", "sub/x", "x");
+        sync(&pair);
+        let agent = pair.agent("replica", "alpha");
+        let place = disk.path().join("alpha");
+        copy_tree(&agent, &place).unwrap();
+        fs::remove_dir_all(&agent).unwrap();
+        std::os::unix::fs::symlink(&place, &agent).unwrap();
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        let package = pair.package();
+        let mode = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(place.join("s/sub"), mode).unwrap()
+        };
+        mode(0o555);
+        let before = tree(&place);
+        for _ in 0..3 {
+            alpha_fails(&pair, &package, "read-only");
+            assert_eq!(tree(&place), before);
+            assert_eq!(saved(&pair), []);
+        }
+        mode(0o755);
+        assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+        assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v2");
+        assert_eq!(targets(&pair), [target(&id, "alpha", "copy")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_two_agents_share_stays_when_no_copy_can_be_made() {
+        let pair = Pair::new();
+        pair.share_agent_folder();
+        let id = given(&pair, "symlink", &["alpha"]);
+        let link = pair.library("replica").join("s/.env");
+        std::os::unix::fs::symlink(base(&pair), &link).unwrap();
+        setting(&pair, "sync_mode", "copy");
+        give(&pair, "source", &id, "beta");
+        let package = pair.package();
+        for _ in 0..3 {
+            let messages = messages(&run(&pair, &package, &all(), false));
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].starts_with("s: beta: "), "{messages:?}");
+            assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v1");
+            assert_eq!(targets(&pair), [target(&id, "alpha", "symlink")]);
+        }
+        fs::remove_file(&link).unwrap();
+        for _ in 0..2 {
+            assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+        }
+        assert_eq!(seen(&pair, "alpha", "s").unwrap(), "v1");
+        assert!(run(&pair, &package, &all(), false).plan.agents.is_empty());
+        assert_eq!(saved(&pair), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_skill_keeps_its_ignored_links() {
+        use std::os::unix::fs::symlink;
+        for to in ["t", "cat/t"] {
+            let pair = Pair::new();
+            let id = given(&pair, "copy", &["alpha"]);
+            let library = pair.library("replica");
+            // One leads out of the folder, one to a file in it by way of that one.
+            let out = if to == "t" {
+                "../shared.env"
+            } else {
+                "../../shared.env"
+            };
+            fs::write(library.join("shared.env"), "x").unwrap();
+            edit(&pair, "source", "s", ".gitignore", ".env*\n");
+            sync(&pair);
+            symlink(out, library.join("s/.env")).unwrap();
+            symlink(".env", library.join("s/.env2")).unwrap();
+            move_skill(&pair, "source", &id, to);
+            give(&pair, "source", &id, "alpha");
+            sync(&pair);
+            assert_eq!(names(&pair, "alpha"), ["t"], "{to}");
+            let copy = pair.agent("replica", "alpha").join("t");
+            assert_eq!(fs::read_to_string(copy.join(".env2")).unwrap(), "x", "{to}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_that_a_copy_cannot_replace_stays() {
@@ -3661,27 +3942,6 @@ mod tests {
             assert_eq!(targets(&pair), [target(&id, "alpha", mode)], "{mode}");
             assert_eq!(saved(&pair), [], "{mode}");
             assert!(sync(&pair).plan.agents.is_empty(), "{mode}");
-        }
-    }
-
-    #[test]
-    fn a_rename_stopped_anywhere_is_finished_on_the_next_run() {
-        for mode in MODES {
-            let points = stopped_anywhere(
-                |pair| {
-                    let id = given(pair, mode, &["alpha"]);
-                    move_skill(pair, "source", &id, "t");
-                    give(pair, "source", &id, "alpha");
-                },
-                |pair, point| {
-                    assert_eq!(names(pair, "alpha"), ["t"], "{mode} {point}");
-                    assert_eq!(targets(pair).len(), 1, "{mode} {point}");
-                    let mut copies = saved(pair).into_iter();
-                    let of_agent = copies.any(|(path, _)| path.starts_with("agents/"));
-                    assert!(!of_agent, "{mode} {point}");
-                },
-            );
-            assert!(points.contains(&"agent folder set aside".to_string()));
         }
     }
 
