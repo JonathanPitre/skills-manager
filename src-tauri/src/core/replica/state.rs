@@ -61,11 +61,16 @@ pub fn is_replica() -> bool {
 }
 
 /// Writes beside `path` and renames, so a record is never half written.
+/// Leaves a file that already says this alone.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let body = serde_json::to_vec_pretty(value)?;
+    if fs::read(path).is_ok_and(|current| current == body) {
+        return Ok(());
+    }
     let parent = path.parent().context("record path has no folder")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.write_all(&body)?;
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("cannot write {}", path.display()))?;

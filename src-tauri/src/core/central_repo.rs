@@ -521,7 +521,7 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
 
 /// Recreate a link as a link. Following it would turn a file link into a copy
 /// and fail outright on a directory link, aborting a cross-volume move.
-fn copy_symlink(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn copy_symlink(source: &Path, destination: &Path) -> Result<()> {
     let link = fs::read_link(source)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;

@@ -212,7 +212,7 @@ fn relative_path(skill: &Path, path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
+pub(super) fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
     let mut file = fs::File::open(path)?;
     #[cfg(unix)]
     let executable = {

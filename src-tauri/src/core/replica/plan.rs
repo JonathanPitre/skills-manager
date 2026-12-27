@@ -48,7 +48,7 @@ pub enum Action {
 
 impl Action {
     /// Whether the source's version ends up on the replica.
-    fn syncs(&self) -> bool {
+    pub(super) fn syncs(&self) -> bool {
         !matches!(
             self,
             Action::Conflict | Action::Delete | Action::Unsupported
@@ -92,6 +92,9 @@ pub struct Plan {
     pub skills: Vec<ItemStep>,
     pub presets: Vec<ItemStep>,
     pub agents: Vec<AgentStep>,
+    /// Source to local id, for every skill that is or stays under the source.
+    #[serde(skip)]
+    pub(super) members: HashMap<String, String>,
 }
 
 /// Reads only. A folder or record that cannot be read is an error.
@@ -191,6 +194,10 @@ fn build_for(
         })
         .collect();
     library.block_recorded_folders(&members, &replaced, &mut agents);
+    let members = members
+        .into_iter()
+        .map(|(id, local_id)| (id.to_string(), local_id.to_string()))
+        .collect();
     skills.extend(deleted);
 
     Ok(Plan {
@@ -198,6 +205,7 @@ fn build_for(
         skills,
         presets,
         agents,
+        members,
     })
 }
 
@@ -735,7 +743,7 @@ impl Library {
     }
 }
 
-fn as_received(disk: &Scan, record: &ReceivedSkill) -> bool {
+pub(super) fn as_received(disk: &Scan, record: &ReceivedSkill) -> bool {
     same_files(&disk.files, &record.files) && disk.links == record.links
 }
 
@@ -747,7 +755,7 @@ fn new_link(disk: &Scan, record: Option<&ReceivedSkill>) -> bool {
 }
 
 /// Whether an ignored path is, holds or is inside an incoming one.
-fn collides(kept: &[String], files: &FileMap) -> bool {
+pub(super) fn collides(kept: &[String], files: &FileMap) -> bool {
     let kept: Vec<String> = kept.iter().map(|path| path_key(path)).collect();
     files.keys().map(|file| path_key(file)).any(|file| {
         kept.iter()
@@ -764,14 +772,14 @@ fn same_preset(local: &ScenarioRecord, skills: &[String], other: &PresetEntry) -
 }
 
 /// Whether the path key `inner` is below `outer`.
-fn inside(inner: &str, outer: &str) -> bool {
+pub(super) fn inside(inner: &str, outer: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The records in `replica/<kind>/`.
-fn read_records<T: DeserializeOwned>(kind: &str) -> Result<Vec<T>> {
+pub(super) fn read_records<T: DeserializeOwned>(kind: &str) -> Result<Vec<T>> {
     let folder = state::dir().join(kind);
     if !exists(&folder)? {
         return Ok(Vec::new());
@@ -794,7 +802,7 @@ fn read_records<T: DeserializeOwned>(kind: &str) -> Result<Vec<T>> {
         .collect()
 }
 
-fn exists(path: &Path) -> Result<bool> {
+pub(super) fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
@@ -803,7 +811,7 @@ fn exists(path: &Path) -> Result<bool> {
 }
 
 /// The folder's files, or None for a file or a link that leads to no folder.
-fn scanned(dir: &Path) -> Result<Option<Scan>> {
+pub(super) fn scanned(dir: &Path) -> Result<Option<Scan>> {
     match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => Ok(Some(scan(dir, &IgnoreRules::from_dir(dir)?)?)),
         Ok(_) => Ok(None),
@@ -814,7 +822,7 @@ fn scanned(dir: &Path) -> Result<Option<Scan>> {
 
 /// What is on disk at `path`, compared by `path_key` and spelled as on disk.
 /// A file where a folder of `path` would go counts.
-fn occupant(root: &Path, path: &str) -> Result<Option<String>> {
+pub(super) fn occupant(root: &Path, path: &str) -> Result<Option<String>> {
     let mut dir = root.to_path_buf();
     let mut found = Vec::new();
     for part in path.split('/') {

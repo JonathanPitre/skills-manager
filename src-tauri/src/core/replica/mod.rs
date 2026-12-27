@@ -1,5 +1,6 @@
 //! Keeping a replica's library in step with its source.
 
+pub mod apply;
 pub mod files;
 pub mod package;
 pub mod plan;
