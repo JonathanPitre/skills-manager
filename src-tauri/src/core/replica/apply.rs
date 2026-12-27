@@ -1152,14 +1152,10 @@ fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) 
         TargetState::LinkToSource => false,
         // Ours, to a folder that the skill has left.
         TargetState::ForeignLink => !fs::read_link(target)?.starts_with(central_repo::skills_dir()),
-        // One that cannot be read is saved as well.
-        TargetState::RealDir => {
-            !sync_engine::copy_is_unedited(target, source, &[]).unwrap_or(false)
-                && !holds_only(target, known, source)
-        }
-        TargetState::RealFile => true,
+        // A folder is read below, once nobody can edit it in its place.
+        TargetState::RealDir | TargetState::RealFile => true,
     };
-    let aside = Aside {
+    let mut aside = Aside {
         target: target.to_path_buf(),
         skill: step.skill.clone(),
         agent: step.agent.clone(),
@@ -1170,6 +1166,7 @@ fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) 
     ensure!(!exists(&to)?, "{} is still there", to.display());
     file_watcher::mute_self_writes(target);
     state::write_json(&work_dir().join("agent.json"), &aside)?;
+    reached("agent folder noted");
     if let Err(err) = fault("other disk").and_then(|()| fs::rename(target, &to)) {
         let parent = target.parent().context("agent folder has no parent")?;
         // Only then is a copy worth it, and only if the original can go.
@@ -1179,6 +1176,15 @@ fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) 
             false => Err(err.into()),
         };
         moved.with_context(|| format!("cannot remove {}", target.display()))?;
+    }
+    // One that cannot be read is saved as well.
+    if to.is_dir()
+        && !to.is_symlink()
+        && (sync_engine::copy_is_unedited(&to, source, &[]).unwrap_or(false)
+            || holds_only(&to, known, source))
+    {
+        aside.edited = false;
+        state::write_json(&work_dir().join("agent.json"), &aside)?;
     }
     reached("agent folder set aside");
     Ok(())
@@ -1518,22 +1524,24 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     remove(&rest)
 }
 
-/// What `copy_tree` copies from `path`, without the names and permissions that
-/// another disk may change.
-fn contents(path: &Path) -> Result<Vec<String>> {
-    let mut found = Vec::new();
-    for entry in walkdir::WalkDir::new(path).follow_root_links(false) {
+/// What `copy_tree` copies from `root`, without the permissions that another
+/// disk may change.
+fn contents(root: &Path) -> Result<HashMap<PathBuf, String>> {
+    let mut found = HashMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry?;
         let (path, kind) = (entry.path(), entry.file_type());
-        if kind.is_symlink() {
-            found.push(fs::read_link(path)?.to_string_lossy().into_owned());
+        let what = if kind.is_symlink() {
+            fs::read_link(path)?.to_string_lossy().into_owned()
         } else if kind.is_file() {
-            found.push(file_entry(path)?.sha256);
+            file_entry(path)?.sha256
         } else if kind.is_dir() {
-            found.push(String::new());
-        }
+            String::new()
+        } else {
+            continue;
+        };
+        found.insert(path.strip_prefix(root)?.to_path_buf(), what);
     }
-    found.sort();
     Ok(found)
 }
 
@@ -4987,18 +4995,42 @@ mod tests {
 
     #[test]
     fn an_edit_during_a_move_to_another_disk_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
-        write(&from, "SKILL.md", "v1");
-        let edited = from.clone();
-        let _hooked = hook(move |at| {
-            if at == "copied" {
-                write(&edited, "SKILL.md", "mine");
-            }
-        });
-        assert!(move_across_disks(&from, &to).is_err());
-        assert_eq!(tree(&from), owned(&[("SKILL.md", "mine")]));
-        assert!(!to.exists());
+        // An edit, then a new name.
+        for now in [("SKILL.md", "mine"), ("mine.md", "v1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            write(&from, "SKILL.md", "v1");
+            let edited = from.clone();
+            let _hooked = hook(move |at| {
+                if at == "copied" {
+                    fs::remove_file(edited.join("SKILL.md")).unwrap();
+                    write(&edited, now.0, now.1);
+                }
+            });
+            assert!(move_across_disks(&from, &to).is_err());
+            assert_eq!(tree(&from), owned(&[now]));
+            assert!(!to.exists());
+        }
+    }
+
+    #[test]
+    fn an_edit_just_before_an_agent_copy_is_set_aside_is_saved() {
+        for other_disk in [false, true] {
+            let pair = Pair::new();
+            given(&pair, "copy", &["alpha"]);
+            edit(&pair, "source", "s", "SKILL.md", "v2");
+            let package = pair.package();
+            let file = pair.agent("replica", "alpha").join("s/SKILL.md");
+            FAULTS.with(|now| now.borrow_mut().extend(other_disk.then_some("other disk")));
+            let _faulty = Faulty;
+            let _hooked = hook(move |at| {
+                if at == "agent folder noted" {
+                    fs::write(&file, "mine").unwrap();
+                }
+            });
+            run(&pair, &package, &all(), false);
+            assert!(saved(&pair).iter().any(|(_, body)| body == "mine"));
+        }
     }
 
     #[cfg(unix)]
