@@ -32,7 +32,7 @@ pub struct IgnoreRules {
 
 impl IgnoreRules {
     pub fn from_dir(skill: &Path) -> Result<Self> {
-        let root = canonical_dir(skill)?;
+        canonical_dir(skill)?;
         let mut rules = Self::default();
         let mut walk = WalkDir::new(skill).into_iter();
         while let Some(entry) = walk.next() {
@@ -49,7 +49,8 @@ impl IgnoreRules {
                 }
             }
             let file = entry.path().join(GITIGNORE);
-            if is_sent_file(&root, &file) {
+            // A linked `.gitignore` is not read, as in Git.
+            if fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
                 let body =
                     fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
                 let folder = if relative.is_empty() {
@@ -88,12 +89,17 @@ impl IgnoreRules {
         Ok(())
     }
 
-    /// Whether `relative`, or any folder above it, is ignored.
+    /// Whether `relative`, or any folder above it, is ignored. No rule can
+    /// ignore a `.gitignore` itself, so both sides of a sync see the same rules.
     pub fn is_ignored(&self, relative: &str, is_dir: bool) -> bool {
         relative
             .match_indices('/')
             .map(|(end, _)| (&relative[..end], true))
-            .chain([(relative, is_dir)])
+            .chain(
+                [(relative, is_dir)]
+                    .into_iter()
+                    .filter(|&(path, is_dir)| is_dir || path.rsplit('/').next() != Some(GITIGNORE)),
+            )
             .any(|(path, is_dir)| self.matches(path, is_dir))
     }
 
@@ -144,7 +150,9 @@ pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
             scan.kept.push(relative);
         } else if kind.is_dir() {
             continue;
-        } else if kind.is_symlink() && !is_sent_file(&root, entry.path()) {
+        } else if kind.is_symlink()
+            && (name == GITIGNORE || !is_sent_target(&root, entry.path(), rules))
+        {
             // Junctions count as symlinks here, and are never walked into.
             scan.links.push(relative);
         } else if kind.is_file() || kind.is_symlink() {
@@ -180,10 +188,17 @@ fn canonical_dir(skill: &Path) -> Result<std::path::PathBuf> {
     Ok(root)
 }
 
-/// A regular file, or a link that ends at one inside the canonical `root`.
+/// Whether a link ends at a regular file inside the canonical `root` that would
+/// be sent itself, so it cannot carry out what stays local.
 /// Both sides come from `fs::canonicalize`, so Windows prefixes agree.
-fn is_sent_file(root: &Path, path: &Path) -> bool {
-    fs::canonicalize(path).is_ok_and(|real| real.starts_with(root) && real.is_file())
+fn is_sent_target(root: &Path, link: &Path, rules: &IgnoreRules) -> bool {
+    let Ok(real) = fs::canonicalize(link) else {
+        return false;
+    };
+    real.is_file()
+        && relative_path(root, &real).is_ok_and(|target| {
+            !target.split('/').any(|part| part == ".git") && !rules.is_ignored(&target, false)
+        })
 }
 
 fn relative_path(skill: &Path, path: &Path) -> Result<String> {
@@ -354,6 +369,62 @@ mod tests {
         assert_eq!(keys(&s.files), ["SKILL.md", "in.md", "sub/y.md"]);
         assert_eq!(s.files["in.md"], s.files["SKILL.md"]);
         assert_eq!(s.links, ["dead", "dir", "out"]);
+    }
+
+    #[test]
+    fn a_gitignore_is_sent_even_when_a_rule_names_it() {
+        let entries = [
+            (".gitignore", ".gitignore\nlogs/\n"),
+            ("sub/.gitignore", "*\n"),
+            ("logs/.gitignore", "!*\n"),
+        ];
+        let dir = skill(&entries);
+        let s = scanned(dir.path());
+        assert_eq!(keys(&s.files), [".gitignore", "sub/.gitignore"]);
+        assert_eq!(s.kept, ["logs"]);
+
+        let sent: BTreeMap<_, _> = entries[..2]
+            .iter()
+            .map(|(path, body)| (path.to_string(), body.as_bytes().to_vec()))
+            .collect();
+        for rules in [
+            IgnoreRules::from_dir(dir.path()).unwrap(),
+            IgnoreRules::from_contents(&sent).unwrap(),
+        ] {
+            assert!(!rules.is_ignored(".gitignore", false));
+            assert!(!rules.is_ignored("sub/.gitignore", false));
+            assert!(rules.is_ignored("sub/other", false));
+            assert!(rules.is_ignored("logs/.gitignore", false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_files_that_stay_local_are_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = skill(&[
+            (".gitignore", ".env\nlogs/\n"),
+            (".env", "secret"),
+            ("logs/a.log", "l"),
+            (".git/config", "c"),
+        ]);
+        symlink(".env", dir.path().join("in.md")).unwrap();
+        symlink(".git/config", dir.path().join("x")).unwrap();
+        symlink("logs/a.log", dir.path().join("log.md")).unwrap();
+        let s = scanned(dir.path());
+        assert_eq!(keys(&s.files), [".gitignore"]);
+        assert_eq!(s.links, ["in.md", "log.md", "x"]);
+    }
+
+    // Git does not follow one either, and a package cannot carry the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_gitignore_is_neither_read_nor_sent() {
+        let dir = skill(&[("rules", "drop.md\n"), ("drop.md", "d")]);
+        std::os::unix::fs::symlink("rules", dir.path().join(".gitignore")).unwrap();
+        let s = scanned(dir.path());
+        assert_eq!(keys(&s.files), ["drop.md", "rules"]);
+        assert_eq!(s.links, [".gitignore"]);
     }
 
     #[cfg(unix)]
