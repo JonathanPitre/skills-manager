@@ -401,8 +401,14 @@ fn check(manifest: &Manifest) -> Result<()> {
         );
     }
     let mut presets = BTreeSet::new();
+    let mut names = BTreeSet::new();
     for preset in &manifest.presets {
         check_id(&preset.id)?;
+        ensure!(
+            names.insert(preset.name.as_str()),
+            "preset name used twice: {}",
+            preset.name
+        );
         ensure!(
             presets.insert(preset.id.as_str()),
             "preset id used twice: {}",
@@ -459,7 +465,9 @@ fn check_path(path: &str) -> Result<()> {
     let drive = matches!(path.as_bytes(), [letter, b':'] | [letter, b':', b'/', ..]
         if letter.is_ascii_alphabetic());
     ensure!(
-        !drive && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+        !drive
+            && !path.contains('\0')
+            && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
         "unsafe path: {path:?}"
     );
     Ok(())
@@ -891,6 +899,7 @@ mod tests {
             "",
             "a//b",
             "./x",
+            "a\0b",
         ] {
             let skill = refused(&package, |m| m.skills[0].path = path.into());
             let file = refused(&package, |m| {
@@ -999,8 +1008,16 @@ mod tests {
         assert!(error.contains("inside another skill"), "{error}");
         let error = refused(&package, |m| m.skills[1].id = m.skills[0].id.clone());
         assert!(error.contains("skill id used twice"), "{error}");
-        let error = refused(&package, |m| m.presets.push(m.presets[0].clone()));
+        let error = refused(&package, |m| {
+            m.presets.push(m.presets[0].clone());
+            m.presets.last_mut().unwrap().name = "other".into();
+        });
         assert!(error.contains("preset id used twice"), "{error}");
+        let error = refused(&package, |m| {
+            m.presets.push(m.presets[0].clone());
+            m.presets.last_mut().unwrap().id = "other".into();
+        });
+        assert!(error.contains("preset name used twice"), "{error}");
         let error = refused(&package, |m| m.presets[0].skills.push("gone".into()));
         assert!(error.contains("unknown skill"), "{error}");
     }
