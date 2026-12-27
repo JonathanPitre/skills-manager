@@ -1,7 +1,7 @@
 //! The package a source hands to a replica: a ZIP of `manifest.json` and
 //! `files/<sha256>`, so it cannot hold a link or an escaping name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
 use super::files::{scan, FileMap, IgnoreRules};
@@ -16,10 +17,16 @@ use super::state::{self, SourceInfo};
 use crate::core::git_backup::default_device_name;
 use crate::core::git_fetcher::validate_git_url;
 use crate::core::scenario_service::deployed_records;
+use crate::core::skill_metadata::is_portable_dir_name;
 use crate::core::skill_store::{SkillRecord, SkillStore};
-use crate::core::sync_metadata::{relative_skill_path, with_repo_lock};
+use crate::core::sync_metadata::{path_key, relative_skill_path, with_repo_lock};
 
 pub const PROTOCOL: u32 = 1;
+
+/// Keeps a small ZIP from filling memory with its manifest.
+const MAX_MANIFEST: u64 = 64 << 20;
+/// Folders of the library that no skill may take.
+const RESERVED_FOLDERS: [&str; 3] = [".git", ".skills-manager", ".replica-work"];
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
@@ -129,6 +136,8 @@ fn pack_locked(store: &SkillStore, out: &Path) -> Result<PackReport> {
         skills,
         presets,
     };
+    // Never write what `open` refuses.
+    check(&manifest)?;
     write_package(&manifest, &sources, out)?;
     Ok(PackReport {
         path: out.to_path_buf(),
@@ -154,17 +163,11 @@ fn skill_entry(
         dir.display()
     );
     for (relative, file) in &found.files {
-        // `open` refuses a backslash, which is a separator on Windows.
-        ensure!(
-            !relative.contains('\\'),
-            "file name has a backslash: {relative}"
-        );
         sources
             .entry(file.sha256.clone())
             .or_insert_with(|| dir.join(relative));
     }
     let path = relative_skill_path(&record.central_path)?;
-    ensure!(!path.contains('\\'), "folder name has a backslash: {path}");
     let remote = matches!(record.source_type.as_str(), "git" | "skillssh");
     let source_ref = record
         .source_ref
@@ -233,8 +236,13 @@ fn write_package(
     for (sha256, path) in sources {
         add_file(&mut zip, sha256, path)?;
     }
+    let body = serde_json::to_vec(manifest)?;
+    ensure!(
+        body.len() as u64 <= MAX_MANIFEST,
+        "the library is too large to pack"
+    );
     zip.start_file("manifest.json", entry_options())?;
-    zip.write_all(&serde_json::to_vec(manifest)?)?;
+    zip.write_all(&body)?;
     zip.finish()?;
     temp.as_file().sync_all()?;
     temp.persist(out)
@@ -251,23 +259,246 @@ fn add_file(zip: &mut zip::ZipWriter<&fs::File>, sha256: &str, path: &Path) -> R
     let changed = || format!("{} changed while packing; run it again", path.display());
     let mut file = fs::File::open(path).with_context(changed)?;
     zip.start_file(format!("files/{sha256}"), entry_options())?;
+    let found = copy_hashed(&mut file, zip).with_context(changed)?;
+    ensure!(found == sha256, changed());
+    Ok(())
+}
+
+/// Copies `from` to `to` and returns the SHA-256 of what was copied.
+fn copy_hashed(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer).with_context(changed)?;
+        let read = from.read(&mut buffer)?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
-        zip.write_all(&buffer[..read])?;
+        to.write_all(&buffer[..read])?;
     }
-    ensure!(hex::encode(hasher.finalize()) == sha256, changed());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// An opened package, checked as a whole. Its files are removed on drop.
+pub struct Package {
+    pub manifest: Manifest,
+    files: TempDir,
+}
+
+impl Package {
+    pub fn open(path: &Path) -> Result<Package> {
+        let file =
+            fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let mut zip = zip::ZipArchive::new(file).context("this is not a package")?;
+        let manifest = read_manifest(&mut zip)?;
+        check(&manifest)?;
+
+        let mut wanted: BTreeSet<&str> = manifest
+            .skills
+            .iter()
+            .flat_map(|skill| skill.files.values())
+            .map(|file| file.sha256.as_str())
+            .collect();
+        let files = tempfile::tempdir()?;
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index)?;
+            let name = entry.name().to_string();
+            if name == "manifest.json" {
+                continue;
+            }
+            // Only a hash the manifest names becomes a file name.
+            let sha256 = name
+                .strip_prefix("files/")
+                .and_then(|sha256| wanted.take(sha256))
+                .with_context(|| format!("unexpected entry in the package: {name}"))?;
+            let mut out = fs::File::create(files.path().join(sha256))?;
+            let found = copy_hashed(&mut entry, &mut out)
+                .with_context(|| format!("cannot unpack {name}"))?;
+            ensure!(found == sha256, "{name} does not match its hash");
+        }
+        if let Some(sha256) = wanted.first() {
+            bail!("the package is missing files/{sha256}");
+        }
+        Ok(Package { manifest, files })
+    }
+
+    /// Where the file with this hash was unpacked.
+    pub fn file(&self, sha256: &str) -> PathBuf {
+        self.files.path().join(sha256)
+    }
+
+    /// The skill's rules, from its packed `.gitignore` files.
+    pub fn rules(&self, skill: &SkillEntry) -> Result<IgnoreRules> {
+        let files = skill
+            .files
+            .iter()
+            .filter(|(path, _)| path.ends_with(".gitignore"))
+            .map(|(path, file)| Ok((path.clone(), fs::read(self.file(&file.sha256))?)))
+            .collect::<Result<_>>()?;
+        IgnoreRules::from_contents(&files)
+    }
+}
+
+/// The manifest, once its protocol is one this version reads.
+fn read_manifest(zip: &mut zip::ZipArchive<fs::File>) -> Result<Manifest> {
+    #[derive(Deserialize)]
+    struct Header {
+        protocol: u32,
+    }
+    let mut body = Vec::new();
+    zip.by_name("manifest.json")
+        .context("the package has no manifest.json")?
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut body)?;
+    ensure!(
+        body.len() as u64 <= MAX_MANIFEST,
+        "manifest.json is too large"
+    );
+    let unreadable = "cannot read manifest.json";
+    let Header { protocol } = serde_json::from_slice(&body).context(unreadable)?;
+    ensure!(
+        protocol == PROTOCOL,
+        "the package uses protocol {protocol}, but this version reads protocol {PROTOCOL}"
+    );
+    serde_json::from_slice(&body).context(unreadable)
+}
+
+/// Everything about a manifest that can be judged without its files.
+fn check(manifest: &Manifest) -> Result<()> {
+    ensure!(!manifest.skills.is_empty(), "the package has no skills");
+    check_id(&manifest.source.id)?;
+    let mut ids = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for skill in &manifest.skills {
+        check_id(&skill.id)?;
+        ensure!(
+            ids.insert(skill.id.as_str()),
+            "skill id used twice: {}",
+            skill.id
+        );
+        check_path(&skill.path)?;
+        ensure!(
+            !skill.path.split('/').any(|part| RESERVED_FOLDERS
+                .iter()
+                .any(|reserved| part.eq_ignore_ascii_case(reserved))),
+            "skill path uses a reserved folder: {}",
+            skill.path
+        );
+        ensure!(
+            paths.insert(path_key(&skill.path)),
+            "skill path used twice: {}",
+            skill.path
+        );
+        check_files(skill).with_context(|| format!("bad skill '{}'", skill.path))?;
+    }
+    for path in &paths {
+        ensure!(
+            !parents(path).any(|parent| paths.contains(parent)),
+            "skill path is inside another skill: {path}"
+        );
+    }
+    let mut presets = BTreeSet::new();
+    for preset in &manifest.presets {
+        check_id(&preset.id)?;
+        ensure!(
+            presets.insert(preset.id.as_str()),
+            "preset id used twice: {}",
+            preset.id
+        );
+        if let Some(id) = preset.skills.iter().find(|id| !ids.contains(id.as_str())) {
+            bail!("preset '{}' has an unknown skill: {id}", preset.name);
+        }
+    }
     Ok(())
+}
+
+fn check_files(skill: &SkillEntry) -> Result<()> {
+    ensure!(!skill.files.is_empty(), "no files");
+    for (path, file) in &skill.files {
+        check_path(path)?;
+        ensure!(
+            !path
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git")),
+            "file path is inside .git: {path}"
+        );
+        ensure!(
+            !parents(path).any(|parent| skill.files.contains_key(parent)),
+            "path is inside a file: {path}"
+        );
+        ensure!(
+            file.sha256.len() == 64
+                && file
+                    .sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "bad sha256 for {path}"
+        );
+    }
+    Ok(())
+}
+
+/// Ids become file names.
+fn check_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "bad id: {id:?}"
+    );
+    Ok(())
+}
+
+/// A relative path with `/` that cannot leave its folder on any system.
+fn check_path(path: &str) -> Result<()> {
+    // A backslash is a separator on Windows.
+    ensure!(!path.contains('\\'), "path has a backslash: {path}");
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    ensure!(
+        !drive && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+        "unsafe path: {path:?}"
+    );
+    Ok(())
+}
+
+/// The folders above `path`: "a" and "a/b" for "a/b/c".
+fn parents(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
+/// Why this skill cannot be stored on such a disk, or None.
+pub fn unsupported(skill: &SkillEntry, windows: bool, ignores_case: bool) -> Option<String> {
+    if windows {
+        let bad = std::iter::once(&skill.path)
+            .chain(skill.files.keys())
+            .flat_map(|path| path.split('/'))
+            .find(|name| !is_portable_dir_name(name));
+        if let Some(name) = bad {
+            return Some(format!("Windows cannot store the name '{name}'"));
+        }
+    }
+    if ignores_case {
+        // Folders count too: "A/x" and "a/y" would share one folder.
+        let mut seen = BTreeMap::new();
+        for path in skill.files.keys() {
+            for name in parents(path).chain([path.as_str()]) {
+                match seen.insert(path_key(name), name) {
+                    Some(other) if other != name => {
+                        return Some(format!("'{other}' and '{name}' differ only by case"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::replica::files;
     use crate::core::replica::test_support::{write, Pair};
     use crate::core::skill_store::{ScenarioRecord, SkillTargetRecord};
     use crate::core::sync_metadata;
@@ -538,5 +769,292 @@ mod tests {
             assert_eq!(report.skipped_links, ["one/out"]);
             assert_eq!((report.skills, report.path), (1, out));
         });
+    }
+
+    type Entries = BTreeMap<String, Vec<u8>>;
+
+    /// A valid package of skills "one" and "two" with preset "p".
+    fn valid() -> (Pair, PathBuf) {
+        let pair = Pair::new();
+        let id = pair.skill(
+            "source",
+            "one",
+            &[
+                ("SKILL.md", "one"),
+                (".gitignore", "*.tmp\n"),
+                ("sub/.gitignore", "local\n"),
+                ("sub/a.md", "same"),
+            ],
+        );
+        pair.skill("source", "two", &[("SKILL.md", "two"), ("a.md", "same")]);
+        pair.on("source", |store| {
+            store
+                .insert_scenario(&ScenarioRecord {
+                    id: "p".into(),
+                    name: "Writing".into(),
+                    description: None,
+                    icon: None,
+                    sort_order: 1,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store.add_skill_to_scenario("p", &id).unwrap();
+            sync_metadata::write_all_from_db(store).unwrap();
+        });
+        let package = pair.package();
+        (pair, package)
+    }
+
+    /// Why a copy of `package` with edited entries does not open.
+    fn refused_entries(package: &Path, edit: impl FnOnce(&mut Entries)) -> String {
+        let mut zip = zip::ZipArchive::new(fs::File::open(package).unwrap()).unwrap();
+        let mut entries = Entries::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            entries.insert(entry.name().to_string(), body);
+        }
+        edit(&mut entries);
+        let copy = package.with_extension("edited");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&copy).unwrap());
+        for (name, body) in entries {
+            zip.start_file(name, entry_options()).unwrap();
+            zip.write_all(&body).unwrap();
+        }
+        zip.finish().unwrap();
+        let error = Package::open(&copy).err().expect("opened");
+        format!("{error:#}")
+    }
+
+    /// Why a copy of `package` with an edited manifest does not open.
+    fn refused(package: &Path, edit: impl FnOnce(&mut Manifest)) -> String {
+        refused_entries(package, |entries| {
+            let body = &mut entries.get_mut("manifest.json").unwrap();
+            let mut manifest: Manifest = serde_json::from_slice(body).unwrap();
+            edit(&mut manifest);
+            **body = serde_json::to_vec(&manifest).unwrap();
+        })
+    }
+
+    fn first_file(manifest: &mut Manifest) -> files::FileEntry {
+        manifest.skills[0].files["SKILL.md"].clone()
+    }
+
+    #[test]
+    fn what_pack_wrote_opens() {
+        let (_pair, path) = valid();
+        let package = Package::open(&path).unwrap();
+        assert_eq!(package.manifest.skills.len(), 2);
+        for skill in &package.manifest.skills {
+            for file in skill.files.values() {
+                let body = fs::read(package.file(&file.sha256)).unwrap();
+                assert_eq!(hex::encode(Sha256::digest(&body)), file.sha256);
+            }
+        }
+        let one = package.manifest.skills.iter().find(|s| s.path == "one");
+        let rules = package.rules(one.unwrap()).unwrap();
+        assert!(rules.is_ignored("x.tmp", false));
+        assert!(rules.is_ignored("sub/local", false));
+        assert!(!rules.is_ignored("local", false));
+        let unpacked = package.file("");
+        drop(package);
+        assert!(!unpacked.exists());
+    }
+
+    #[test]
+    fn a_package_that_could_escape_is_refused() {
+        let (_pair, package) = valid();
+        for path in [
+            "../x",
+            "/x",
+            "a/../../x",
+            "C:/x",
+            "a\\..\\x",
+            "",
+            "a//b",
+            "./x",
+        ] {
+            let skill = refused(&package, |m| m.skills[0].path = path.into());
+            let file = refused(&package, |m| {
+                let entry = first_file(m);
+                m.skills[0].files.insert(path.into(), entry);
+            });
+            for error in [skill, file] {
+                assert!(
+                    error.contains("unsafe path") || error.contains("backslash"),
+                    "{path}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_library_folders_are_refused() {
+        let (_pair, package) = valid();
+        for path in [".git/x", ".Skills-Manager/x", "a/.replica-work"] {
+            let error = refused(&package, |m| m.skills[0].path = path.into());
+            assert!(error.contains("reserved"), "{path}: {error}");
+        }
+        for path in [".git/config", "sub/.GIT"] {
+            let error = refused(&package, |m| {
+                let entry = first_file(m);
+                m.skills[0].files.insert(path.into(), entry);
+            });
+            assert!(error.contains("inside .git"), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_plain_name_is_refused() {
+        let (_pair, package) = valid();
+        for id in ["../state", "", "a.b"] {
+            for error in [
+                refused(&package, |m| m.source.id = id.into()),
+                refused(&package, |m| m.skills[0].id = id.into()),
+                refused(&package, |m| m.presets[0].id = id.into()),
+            ] {
+                assert!(error.contains("bad id"), "{id}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_match_its_hash_is_refused() {
+        let (_pair, package) = valid();
+        let name = format!("files/{}", hex::encode(Sha256::digest("same")));
+        let error = refused_entries(&package, |entries| {
+            *entries.get_mut(&name).unwrap() = b"other".to_vec();
+        });
+        assert!(error.contains("does not match"), "{error}");
+        for sha256 in ["../x".to_string(), "A".repeat(64), "a".repeat(63)] {
+            let error = refused(&package, |m| {
+                m.skills[0].files.get_mut("SKILL.md").unwrap().sha256 = sha256.clone();
+            });
+            assert!(error.contains("bad sha256"), "{sha256}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_refused() {
+        let (_pair, package) = valid();
+        let name = format!("files/{}", hex::encode(Sha256::digest("same")));
+        let error = refused_entries(&package, |entries| {
+            entries.remove(&name).unwrap();
+        });
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn an_entry_the_manifest_does_not_name_is_refused() {
+        let (_pair, package) = valid();
+        let unnamed = format!("files/{}", hex::encode(Sha256::digest("x")));
+        for name in [unnamed.as_str(), "extra", "files/../x"] {
+            let error = refused_entries(&package, |entries| {
+                entries.insert(name.into(), b"x".to_vec());
+            });
+            assert!(error.contains("unexpected entry"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_manifest_is_refused() {
+        let (_pair, package) = valid();
+        let error = refused_entries(&package, |entries| {
+            let body = entries.get_mut("manifest.json").unwrap();
+            body.resize(MAX_MANIFEST as usize + 1, b' ');
+        });
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_skill_paths_or_ids_are_refused() {
+        let (_pair, package) = valid();
+        let error = refused(&package, |m| m.skills[1].path = "ONE".into());
+        assert!(error.contains("path used twice"), "{error}");
+        let error = refused(&package, |m| m.skills[1].path = "One/two".into());
+        assert!(error.contains("inside another skill"), "{error}");
+        let error = refused(&package, |m| m.skills[1].id = m.skills[0].id.clone());
+        assert!(error.contains("skill id used twice"), "{error}");
+        let error = refused(&package, |m| m.presets.push(m.presets[0].clone()));
+        assert!(error.contains("preset id used twice"), "{error}");
+        let error = refused(&package, |m| m.presets[0].skills.push("gone".into()));
+        assert!(error.contains("unknown skill"), "{error}");
+    }
+
+    #[test]
+    fn a_path_that_is_both_a_file_and_a_folder_is_refused() {
+        let (_pair, package) = valid();
+        let error = refused(&package, |m| {
+            let entry = first_file(m);
+            m.skills[0].files.insert("SKILL.md/x".into(), entry);
+        });
+        assert!(error.contains("inside a file"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_skill_list_is_refused() {
+        let (_pair, package) = valid();
+        let error = refused(&package, |m| m.skills.clear());
+        assert!(error.contains("no skills"), "{error}");
+        let error = refused(&package, |m| m.skills[0].files.clear());
+        assert!(error.contains("no files"), "{error}");
+    }
+
+    #[test]
+    fn another_protocol_is_refused_with_both_versions() {
+        let (_pair, package) = valid();
+        // A newer layout: nothing but the version can be relied on.
+        let error = refused_entries(&package, |entries| {
+            entries.insert("manifest.json".into(), br#"{"protocol":2}"#.to_vec());
+        });
+        assert!(
+            error.contains("protocol 2") && error.contains("protocol 1"),
+            "{error}"
+        );
+    }
+
+    /// A skill with these files and nothing else that matters.
+    fn with(files: &[&str]) -> SkillEntry {
+        let file = files::FileEntry {
+            sha256: "a".repeat(64),
+            executable: None,
+        };
+        SkillEntry {
+            id: "i".into(),
+            name: "n".into(),
+            path: "one".into(),
+            enabled: true,
+            tags: Vec::new(),
+            agents: Vec::new(),
+            files: files
+                .iter()
+                .map(|f| (f.to_string(), file.clone()))
+                .collect(),
+            source_type: "import".into(),
+            source_ref: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+        }
+    }
+
+    #[test]
+    fn names_a_disk_cannot_store_are_reported() {
+        assert!(unsupported(&with(&["aux.md"]), true, true).is_some());
+        assert!(unsupported(&with(&["a:b.md"]), true, true).is_some());
+        assert!(unsupported(&with(&["a:b.md"]), false, false).is_none());
+        for files in [["A.md", "a.md"], ["D/x", "d/y"], ["A", "a/x"]] {
+            assert!(
+                unsupported(&with(&files), false, true).is_some(),
+                "{files:?}"
+            );
+            assert!(unsupported(&with(&files), false, false).is_none());
+        }
+        assert!(unsupported(&with(&["d/x", "d/y"]), true, true).is_none());
+        let mut skill = with(&["SKILL.md"]);
+        skill.path = "group/nul".into();
+        assert!(unsupported(&skill, true, false).is_some());
     }
 }
