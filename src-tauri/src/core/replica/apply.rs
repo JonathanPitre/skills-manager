@@ -3833,10 +3833,9 @@ mod tests {
                     .into_iter()
                     .flatten()
                     .map(|e| {
-                        (
-                            e.path().to_path_buf(),
-                            e.metadata().unwrap().modified().unwrap(),
-                        )
+                        // Windows can list a folder with an older time than it has.
+                        let metadata = fs::symlink_metadata(e.path()).unwrap();
+                        (e.into_path(), metadata.modified().unwrap())
                     })
                     .collect();
                 let rows = pair.on("replica", |store| {
