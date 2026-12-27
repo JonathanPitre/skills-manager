@@ -3282,6 +3282,57 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_says_whether_a_link_or_a_file_is_saved() {
+        for (mode, there, keeps) in MODES.into_iter().flat_map(|mode| {
+            ["link", "library link", "file"]
+                .into_iter()
+                .flat_map(move |there| [true, false].map(|keeps| (mode, there, keeps)))
+        }) {
+            let at = format!("{mode}, {there}, keeps: {keeps}");
+            let pair = Pair::new();
+            let id = given(&pair, mode, &["alpha"]);
+            let place = pair.agent("replica", "alpha").join("s");
+            sync_engine::remove_target(&place).unwrap();
+            let to = match there {
+                "link" => base(&pair).join("mine"),
+                _ => pair.library("replica").join("gone"),
+            };
+            if there == "file" {
+                fs::write(&place, "mine").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&to, &place).unwrap();
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_dir(&to, &place).unwrap();
+            }
+            if !keeps {
+                take(&pair, "source", &id, "alpha");
+            }
+            // A removal leaves what is not of the kind that its row says.
+            let saves = match there {
+                "link" => keeps || mode == "symlink",
+                "file" => keeps,
+                _ => false,
+            };
+            let action = match keeps {
+                true => AgentAction::Deploy,
+                false => AgentAction::Remove,
+            };
+            let package = pair.package();
+            for dry_run in [true, false] {
+                let report = run(&pair, &package, &ReplaceChoice::default(), dry_run);
+                assert_eq!(messages(&report), [""; 0], "{at}");
+                assert_eq!(
+                    outcomes(&report),
+                    [("alpha", action.clone(), saves)],
+                    "{at}"
+                );
+                assert_eq!(report.saved_to.is_some(), saves && !dry_run, "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn saved_agent_copies_never_overwrite_each_other() {
         let pair = Pair::new();
         given(&pair, "copy", &["alpha"]);

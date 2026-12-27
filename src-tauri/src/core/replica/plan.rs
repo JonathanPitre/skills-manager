@@ -710,7 +710,7 @@ impl Library {
             if deployed {
                 return Ok(None);
             }
-            let save_copy = self.save_copy(target, &current, record)?;
+            let save_copy = self.save_copy(target, &current, record, None)?;
             Ok(Some((AgentAction::Deploy, save_copy)))
         };
 
@@ -738,7 +738,7 @@ impl Library {
             let path = PathBuf::from(&row.target_path);
             let moved = targets.get(row.tool.as_str()).is_some_and(|t| *t != path);
             if moved || !entry.agents.contains(&row.tool) {
-                let save_copy = self.save_copy(&path, &current, record);
+                let save_copy = self.save_copy(&path, &current, record, Some(&row.mode));
                 let step = step(&row.tool, Some(path), AgentAction::Remove, false);
                 steps.push(step.checked(save_copy));
             }
@@ -815,7 +815,7 @@ impl Library {
     ) {
         for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
             let path = PathBuf::from(&row.target_path);
-            let save_copy = self.save_copy(&path, library, record);
+            let save_copy = self.save_copy(&path, library, record, Some(&row.mode));
             let step = AgentStep {
                 source_id: source_id.to_string(),
                 local_id: local_id.to_string(),
@@ -837,15 +837,27 @@ impl Library {
     }
 
     /// Whether the agent folder at `target` must be saved before it is touched.
+    /// `leaving` is the mode of the row that a removal takes away.
     fn save_copy(
         &self,
         target: &Path,
         library: &Path,
         record: Option<&ReceivedSkill>,
+        leaving: Option<&str>,
     ) -> Result<bool> {
-        // First, as a link in a folder that cannot be read blocks too.
-        if sync_engine::classify_target(target, None)? != TargetState::RealDir
-            || !self.rows_at(target).any(|row| row.mode == "copy")
+        // First, as a link in a folder that cannot be read blocks too. The
+        // apply decides the same in `set_aside`, and a removal leaves what is
+        // not of the kind that its row says.
+        match sync_engine::classify_target(target, Some(library))? {
+            TargetState::Absent | TargetState::LinkToSource => return Ok(false),
+            TargetState::ForeignLink => {
+                return Ok(leaving.map_or(true, |mode| mode == "symlink")
+                    && !fs::read_link(target)?.starts_with(&self.root))
+            }
+            TargetState::RealFile => return Ok(leaving.is_none()),
+            TargetState::RealDir => {}
+        }
+        if !self.rows_at(target).any(|row| row.mode == "copy")
             || sync_engine::copy_is_unedited(target, library, &[])?
         {
             return Ok(false);
