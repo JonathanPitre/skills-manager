@@ -443,25 +443,4 @@ mod tests {
             assert!(is_replica());
         });
     }
-
-    #[test]
-    fn a_written_state_is_read_back() {
-        let pair = Pair::new();
-        let source = SourceInfo {
-            id: "i".into(),
-            name: "desk".into(),
-        };
-        pair.on("replica", |_| {
-            let state = ReplicaState {
-                source: source.clone(),
-                last_applied_at: 7,
-            };
-            write_json(&dir().join("state.json"), &state).unwrap();
-        });
-        pair.on("replica", |_| {
-            let state = current().unwrap().unwrap();
-            assert_eq!((state.source, state.last_applied_at), (source, 7));
-            assert!(is_replica());
-        });
-    }
 }

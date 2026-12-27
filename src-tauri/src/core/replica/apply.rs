@@ -635,10 +635,11 @@ impl Run<'_> {
                         })
                     })
             });
-        if known && fs::remove_dir_all(&old).is_ok() {
-            return Ok(());
+        let copy = self.saved.join("skills").join(path);
+        if known {
+            return discard(&old, &copy);
         }
-        save(&old, &self.saved.join("skills").join(path)).map(drop)
+        save(&old, &copy).map(drop)
     }
 
     fn delete_skill(&self, step: &ItemStep, agents: &[&AgentStep]) -> Result<()> {
@@ -1208,6 +1209,7 @@ fn discard(folder: &Path, copy: &Path) -> Result<()> {
     // Renamed first: half of it must not be put back after a stop.
     let gone = unused(&work_dir().join("gone"))?;
     fs::rename(folder, &gone)?;
+    reached("removing");
     if sync_engine::remove_target(&gone).is_err() {
         save(&gone, copy)?;
     }
@@ -1304,8 +1306,13 @@ pub(super) fn finish_stopped(store: &SkillStore, saved: &Path) -> Result<Option<
 /// Never deletes one that holds anything of the user's. Returns the agent folder
 /// that could not be put back.
 pub(super) fn recover(store: &SkillStore, saved: &Path) -> Result<Option<Failure>> {
-    let lost = settle(saved)?;
     let work = work_dir();
+    ensure!(
+        !work.is_symlink(),
+        "{} is a link; remove it",
+        work.display()
+    );
+    let lost = settle(saved)?;
     let old = work.join("old");
     let note = work.join("journal.json");
     // Without a readable journal, saving `old` is all that is left to do.
@@ -4967,6 +4974,54 @@ mod tests {
             ("unknown/notes.txt", "mine"),
         ];
         assert_eq!(saved(&pair), owned(&mine));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_work_folder_that_is_a_link_is_refused() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        sync(&pair);
+        let outside = base(&pair).join("outside");
+        write(&outside, "notes.md", "mine");
+        let work = pair.library("replica").join(".replica-work");
+        std::os::unix::fs::symlink(&outside, &work).unwrap();
+        let package = pair.package();
+        pair.on("replica", |store| {
+            let refused = apply(store, &package, &all(), false).err().unwrap();
+            assert!(format!("{refused:#}").contains("is a link"), "{refused:#}");
+            assert!(state::leave(store).is_err());
+        });
+        assert_eq!(tree(&outside), owned(&[("notes.md", "mine")]));
+        assert_eq!(saved(&pair), []);
+    }
+
+    #[test]
+    fn a_half_removed_skill_is_not_put_back() {
+        let pair = Pair::new();
+        let id = pair.skill("source", "s", &[("SKILL.md", "v1"), ("a.md", "a")]);
+        pair.skill("source", "other", &[("SKILL.md", "o")]);
+        sync(&pair);
+        remove_on_source(&pair, &id);
+        let work = pair.library("replica").join(".replica-work");
+        let package = pair.package();
+        let hooked = hook(move |at| {
+            if at == "removing" {
+                for folder in ["old", "gone"] {
+                    let _ = fs::remove_file(work.join(folder).join("SKILL.md"));
+                }
+                panic!("stopped");
+            }
+        });
+        let stopped = catch_unwind(AssertUnwindSafe(|| run(&pair, &package, &all(), false)));
+        assert!(stopped.is_err());
+        drop(hooked);
+        pair.on("replica", |store| {
+            assert!(state::leave(store).unwrap().is_none());
+            assert_eq!(store.get_all_skills().unwrap().len(), 1);
+        });
+        assert_eq!(files(&pair, "s"), []);
+        assert_eq!(saved(&pair), []);
     }
 
     #[test]
