@@ -4166,7 +4166,9 @@ mod tests {
     }
 
     /// Makes alpha's folder one that cannot be read, runs `check`, and undoes it.
+    #[cfg(unix)]
     fn unread(pair: &Pair, way: &str, check: impl FnOnce()) {
+        use std::os::unix::fs::PermissionsExt;
         let alpha = pair.agent("replica", "alpha");
         let aside = alpha.with_file_name("alpha-aside");
         #[cfg(unix)]
@@ -4174,11 +4176,7 @@ mod tests {
             "skill" => alpha.join("s"),
             _ => alpha.clone(),
         };
-        #[cfg(unix)]
-        let mode = |mode| {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&place, fs::Permissions::from_mode(mode)).unwrap()
-        };
+        let mode = |mode| fs::set_permissions(&place, fs::Permissions::from_mode(mode)).unwrap();
         match way {
             // The skills folder is a file.
             "file" => {
@@ -4188,7 +4186,6 @@ mod tests {
                 fs::remove_file(&alpha).unwrap();
                 fs::rename(&aside, &alpha).unwrap();
             }
-            #[cfg(unix)]
             _ => {
                 mode(0o000);
                 // Root reads it anyway.
@@ -4197,12 +4194,11 @@ mod tests {
                 }
                 mode(0o755);
             }
-            #[cfg(not(unix))]
-            _ => {}
         }
     }
 
     /// Alpha is blocked with a reason, in the preview and in the apply.
+    #[cfg(unix)]
     fn alpha_unread(pair: &Pair, package: &Path, at: &str) -> ApplyReport {
         let shown = |report: &ApplyReport| serde_json::to_value(&report.plan.agents).unwrap();
         let preview = run(pair, package, &all(), true);
@@ -4218,6 +4214,7 @@ mod tests {
         report
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_agent_folder_that_cannot_be_read_blocks_that_agent_alone() {
         for (way, mode) in [
@@ -4264,6 +4261,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_deleted_skill_stays_only_for_the_agent_that_cannot_be_read() {
         for way in ["file", "mode"] {
@@ -4287,6 +4285,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_skill_that_gives_way_leaves_the_unread_agent_to_the_next_apply() {
         for way in ["file", "mode"] {
