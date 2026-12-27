@@ -1318,11 +1318,37 @@ pub(super) fn recover(store: &SkillStore, saved: &Path) -> Result<Option<Failure
         None => {}
     }
     if exists(&work)? {
+        unlock(&work);
+        // Anything under a name that we never use is the user's.
+        let numbered = |name: &str, ours: &str| {
+            let rest = name.strip_prefix(ours);
+            rest.is_some_and(|rest| {
+                let count = rest.strip_prefix('-').map(str::parse::<u32>);
+                rest.is_empty() || matches!(count, Some(Ok(_)))
+            })
+        };
+        // Those of `write_json`.
+        let temporary = |name: &str| {
+            let rest = name.strip_prefix(".tmp");
+            rest.is_some_and(|r| r.len() == 6 && r.chars().all(|c| c.is_ascii_alphanumeric()))
+        };
+        for entry in fs::read_dir(&work)?.collect::<io::Result<Vec<_>>>()? {
+            let file = entry.file_name();
+            let name = lossy(Some(&file));
+            let ours = matches!(
+                &*name,
+                "old" | "new" | "agent" | "agent.json" | "journal.json"
+            ) || numbered(&name, "gone")
+                || numbered(&name, "agent.partial")
+                || temporary(&name);
+            if !ours {
+                save(&entry.path(), &saved.join("unknown").join(&file))?;
+            }
+        }
         // First, as it says nothing true once `new` is gone.
         if exists(&note)? {
             fs::remove_file(&note)?;
         }
-        unlock(&work);
         fs::remove_dir_all(&work).with_context(|| format!("cannot remove {}", work.display()))?;
     }
     Ok(lost)
@@ -4878,6 +4904,33 @@ mod tests {
             tree(dir.path()),
             owned(&[("to/SKILL.md", "s"), ("to/a/b.md", "b")])
         );
+    }
+
+    #[test]
+    fn what_the_user_put_in_the_work_folder_is_saved() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        sync(&pair);
+        let work = pair.library("replica").join(".replica-work");
+        for ours in ["new/SKILL.md", "gone/a", "gone-2/a", "agent.partial/a"] {
+            write(&work, ours, "ours");
+        }
+        for ours in ["agent.partial-2", "agent.json", "journal.json"] {
+            write(&work, ours, "{");
+        }
+        let temporary = tempfile::NamedTempFile::new_in(&work).unwrap();
+        temporary.keep().unwrap();
+        for mine in ["notes.txt", "gone-fishing/a.md", ".tmp-list"] {
+            write(&work, mine, "mine");
+        }
+        assert!(sync(&pair).saved_to.is_some());
+        assert!(!work.exists());
+        let mine = [
+            ("unknown/.tmp-list", "mine"),
+            ("unknown/gone-fishing/a.md", "mine"),
+            ("unknown/notes.txt", "mine"),
+        ];
+        assert_eq!(saved(&pair), owned(&mine));
     }
 
     #[test]
