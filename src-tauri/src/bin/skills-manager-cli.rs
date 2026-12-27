@@ -119,19 +119,21 @@ enum ReplicaCommand {
     /// The first apply makes this library a replica of the package's source.
     /// Refused for another source's package, on the source itself, for a
     /// damaged package, and for a --replace name that matches nothing in the
-    /// package: exit 1, nothing changed.
+    /// package: exit 1, nothing changed apart from finishing a stopped apply.
     ///
     /// Result: `dry_run`, `source`, `skills`, `presets`, `agents`, `saved_to`,
     /// `git_paused` (true while Git sync and `git pull` are off), `failed`
     /// (`name`, `message`). If `failed` is not empty the report is still printed, the
     /// other items stay applied, and the exit code is 1.
     ///
-    /// `action` of a skill or preset: add, update, replace, delete (the source
+    /// `action` of a skill or preset: add, update (its files, or only its name,
+    /// tags, source or members), replace, delete (the source
     /// no longer has it), adopt (already here, now synced), unchanged, conflict
     /// (left alone, see `reason`), unsupported (this system cannot store it).
     ///
     /// `agents` lists only what differs. `action`: deploy, remove, unavailable
-    /// (agent missing or disabled here), blocked (the folder is left alone).
+    /// (agent missing or disabled here), blocked (the folder is left alone; one
+    /// that cannot be read has a `reason`, and the other agents go on).
     /// `source_id` is that of the skill step it belongs to, `local_id` the
     /// skill concerned: that one, or a local skill that gives way to it.
     ///
