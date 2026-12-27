@@ -114,6 +114,17 @@ pub(crate) mod test_support {
             })
         }
 
+        /// Makes "beta" read the folder of "alpha" on the replica.
+        pub(crate) fn share_agent_folder(&self) {
+            self.on("replica", |store| {
+                let agents = store.get_setting("custom_tools").unwrap().unwrap();
+                let mut agents: Vec<CustomToolDef> = serde_json::from_str(&agents).unwrap();
+                agents[1].skills_dir = agents[0].skills_dir.clone();
+                let agents = serde_json::to_string(&agents).unwrap();
+                store.set_setting("custom_tools", &agents).unwrap();
+            });
+        }
+
         /// Packs "source".
         pub(crate) fn package(&self) -> PathBuf {
             let out = self.tmp.path().join("package.zip");

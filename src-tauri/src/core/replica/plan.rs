@@ -654,7 +654,8 @@ impl Library {
                 || matches!(state, TargetState::Absent | TargetState::LinkToSource)
                 || (disk.as_ref().is_some_and(|d| d.kept.is_empty())
                     && (matches(&entry.files) || record.is_some_and(|r| matches(&r.files))));
-            if !ours || link_record {
+            let in_library = sync_engine::is_library_dir(&target, "copy", Some(&new))?;
+            if !ours || link_record || in_library {
                 steps.push(step(agent, Some(target), AgentAction::Blocked, false));
                 continue;
             }
@@ -676,7 +677,7 @@ impl Library {
 
         for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
             let path = PathBuf::from(&row.target_path);
-            let moved = renamed && targets.get(row.tool.as_str()).is_some_and(|t| *t != path);
+            let moved = targets.get(row.tool.as_str()).is_some_and(|t| *t != path);
             if moved || !entry.agents.contains(&row.tool) {
                 let save_copy = self.save_copy(&path, &current, record)?;
                 steps.push(step(&row.tool, Some(path), AgentAction::Remove, save_copy));
@@ -1879,6 +1880,7 @@ mod tests {
     #[test]
     fn a_shared_folder_stays_blocked_while_one_agent_keeps_the_skill() {
         let pair = Pair::new();
+        pair.share_agent_folder();
         both(&pair, "t", &[("SKILL.md", "t")]);
         receive(&pair, "t");
         pair.skill("source", "u", &[("SKILL.md", "other")]);
@@ -1911,6 +1913,49 @@ mod tests {
         assert!(
             found.contains(&("alpha", &AgentAction::Blocked)),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_skill_leaves_a_folder_its_agent_no_longer_reads() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let old = pair.agent("replica", "before").join("s");
+        write(&old, "SKILL.md", "s");
+        pair.on("replica", |store| {
+            record_target(store, "s", "alpha", &old, "copy")
+        });
+        let plan = plan(&pair);
+        let new = pair.agent("replica", "alpha").join("s");
+        let found: Vec<_> = plan.agents.iter().map(|s| (&s.action, &s.path)).collect();
+        assert_eq!(
+            found,
+            [
+                (&AgentAction::Deploy, &Some(new)),
+                (&AgentAction::Remove, &Some(old)),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_folder_that_is_the_library_blocks() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let agent = pair.agent("replica", "alpha");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(pair.library("replica"), &agent).unwrap();
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "alpha", &AgentAction::Blocked, false)]
         );
     }
 
