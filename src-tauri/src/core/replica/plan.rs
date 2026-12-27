@@ -178,7 +178,19 @@ fn build_for(
         library.plan_removals(record, &step.name, &mut agents)?;
         deleted.push(step);
     }
-    library.block_recorded_folders(&members, &mut agents);
+    // Skills whose place a synced one takes: their agent folders go with it.
+    let replaced: HashSet<&str> = manifest
+        .skills
+        .iter()
+        .zip(&skills)
+        .filter(|(_, step)| step.action.syncs())
+        .filter_map(|(entry, step)| {
+            let key = path_key(&entry.path);
+            let (_, skill) = library.skills.iter().find(|(at, _)| *at == key)?;
+            Some(skill.id.as_str()).filter(|id| *id != step.local_id)
+        })
+        .collect();
+    library.block_recorded_folders(&members, &replaced, &mut agents);
     skills.extend(deleted);
 
     Ok(Plan {
@@ -278,9 +290,12 @@ impl Library {
                 .iter()
                 .filter(|other| record.map_or(true, |r| r.source_id != other.source_id))
         };
-        // Another record holds the path until its own step has run, and a row
-        // holds it even while its folder is missing.
-        let promised = others().any(|other| path_key(&other.path) == key);
+        // Another record holds its path, and all inside or around it, until its
+        // own step has run. A row does even while its folder is missing.
+        let promised = others().any(|other| {
+            let held = path_key(&other.path);
+            held == key || inside(&held, &key) || inside(&key, &held)
+        });
         let at_path = self.skills.iter().find(|(other, _)| *other == key);
         let taken = at_path.is_some_and(|(_, skill)| own.is_some_and(|id| skill.id != id));
 
@@ -624,8 +639,13 @@ impl Library {
     }
 
     /// Blocks a deploy into a folder that another skill's row records, unless
-    /// this plan takes that skill out of it.
-    fn block_recorded_folders(&self, members: &HashMap<&str, &str>, steps: &mut [AgentStep]) {
+    /// this plan replaces that skill or takes it out for every agent there.
+    fn block_recorded_folders(
+        &self,
+        members: &HashMap<&str, &str>,
+        replaced: &HashSet<&str>,
+        steps: &mut [AgentStep],
+    ) {
         let local_id = |source_id: &str| {
             members.get(source_id).copied().or_else(|| {
                 let record = self
@@ -635,17 +655,25 @@ impl Library {
                 record.map(|r| r.local_id.as_str())
             })
         };
-        let leaving: HashSet<(&str, PathBuf)> = steps
+        let leaving: HashSet<(&str, String, PathBuf)> = steps
             .iter()
             .filter(|step| step.action == AgentAction::Remove)
-            .filter_map(|step| Some((local_id(&step.source_id)?, step.path.clone()?)))
+            .filter_map(|step| {
+                let id = local_id(&step.source_id)?;
+                Some((id, step.agent.clone(), step.path.clone()?))
+            })
             .collect();
         for step in steps {
             let Some(path) = &step.path else { continue };
             if step.action == AgentAction::Deploy
                 && self.rows_at(path).any(|row| {
                     Some(row.skill_id.as_str()) != local_id(&step.source_id)
-                        && !leaving.contains(&(row.skill_id.as_str(), path.clone()))
+                        && !replaced.contains(row.skill_id.as_str())
+                        && !leaving.contains(&(
+                            row.skill_id.as_str(),
+                            row.tool.clone(),
+                            path.clone(),
+                        ))
                 })
             {
                 step.action = AgentAction::Blocked;
@@ -1577,6 +1605,93 @@ mod tests {
         assert_eq!(found(&pair), AgentAction::Deploy);
         write(&target, ".env", "secret");
         assert_eq!(found(&pair), AgentAction::Blocked);
+    }
+
+    #[test]
+    fn a_skill_cannot_move_inside_another_synced_skills_path() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        both(&pair, "t", &[("SKILL.md", "t")]);
+        receive(&pair, "s");
+        receive(&pair, "t");
+        let mut package = open(&pair);
+        package.manifest.skills.retain(|skill| skill.name == "s");
+        for path in ["t/s", "t"] {
+            // A missing folder loses its row at launch, but keeps its record.
+            let gone = folder(&pair, "replica", "t");
+            if gone.exists() {
+                fs::remove_dir_all(gone).unwrap();
+            }
+            package.manifest.skills[0].path = path.into();
+            let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+            assert_eq!(
+                outcomes(&plan.skills, "s"),
+                [(&Action::Conflict, false)],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replaced_skills_agent_folder_is_taken_over() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.skill("replica", "t", &[("SKILL.md", "t")]);
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha")
+        });
+        let target = pair.agent("replica", "alpha").join("t");
+        write(&target, "SKILL.md", "t");
+        pair.on("replica", |store| {
+            record_target(store, "t", "alpha", &target, "copy")
+        });
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &all_replaced());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Replace, true)]);
+        assert_eq!(
+            agent_outcomes(&plan),
+            [("s", "alpha", &AgentAction::Deploy, true)]
+        );
+    }
+
+    #[test]
+    fn a_shared_folder_stays_blocked_while_one_agent_keeps_the_skill() {
+        let pair = Pair::new();
+        both(&pair, "t", &[("SKILL.md", "t")]);
+        receive(&pair, "t");
+        pair.skill("source", "u", &[("SKILL.md", "other")]);
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "t", "beta");
+            deploy(store, &pair, "source", "u", "alpha");
+        });
+        let shared = pair.agent("replica", "alpha").join("t");
+        write(&shared, "SKILL.md", "t");
+        pair.on("replica", |store| {
+            record_target(store, "t", "alpha", &shared, "copy");
+            record_target(store, "t", "beta", &shared, "copy");
+        });
+        // A different skill that deploys under the same folder name.
+        let mut package = open(&pair);
+        for skill in &mut package.manifest.skills {
+            if skill.name == "u" {
+                skill.name = "t".into();
+                skill.path = "cat/t".into();
+            }
+        }
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        let found: Vec<_> = plan
+            .agents
+            .iter()
+            .filter(|step| step.path.as_ref() == Some(&shared))
+            .map(|step| (step.agent.as_str(), &step.action))
+            .collect();
+        assert!(found.contains(&("alpha", &AgentAction::Remove)));
+        assert!(
+            found.contains(&("alpha", &AgentAction::Blocked)),
+            "{found:?}"
+        );
     }
 
     #[test]
