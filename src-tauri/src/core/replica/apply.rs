@@ -543,6 +543,7 @@ impl Run<'_> {
             return Ok(());
         };
         let place = path_key(&entry.path);
+        let keeps = !disk.kept.is_empty();
         for path in disk.kept {
             let at = path_key(&format!("{from}/{path}"));
             let others = other && (at == place || inside(&at, &place) || inside(&place, &at));
@@ -555,6 +556,9 @@ impl Run<'_> {
             }
             copy_tree(&folder.join(&path), &new.join(&path))
                 .with_context(|| format!("cannot keep {path}"))?;
+        }
+        if keeps {
+            flush(&new)?;
         }
         Ok(())
     }
@@ -1271,6 +1275,7 @@ fn return_aside(folder: &Path, aside: &Aside, saved: &Path) -> Result<()> {
         // Not beside it first: an agent would read that as a skill.
         fault("put back")?;
         copy_tree(folder, target)?;
+        flush(target)?;
         let same = contents(target)? == contents(folder)?;
         ensure!(same, "the copy differs");
         discard(folder, &aside.copy(saved))?;
@@ -1507,6 +1512,7 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     let partial = unused(&to.with_extension("partial"))?;
     copy_tree(from, &partial)?;
     reached("copied");
+    flush(&partial)?;
     // On a disk that ignores case, `Notes` and `notes` become one.
     let same = contents(&partial)? == contents(from)?;
     ensure!(
@@ -1514,6 +1520,7 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
         "the copy differs: a file changed, or two names differ only in case"
     );
     fs::rename(&partial, to)?;
+    sync_metadata::sync_parent_dir(to)?;
     reached("copied to another disk");
     let mut rest = from.to_path_buf();
     if from.starts_with(work_dir()) {
@@ -1591,6 +1598,42 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         fs::copy(from, to)?;
     }
     Ok(())
+}
+
+/// Writes a copied tree to the disk itself. Without it, a power cut after the
+/// original is removed could leave the copy empty.
+fn flush(root: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+        let entry = entry?;
+        let kind = entry.file_type();
+        if kind.is_file() || (cfg!(unix) && kind.is_dir()) {
+            open_to_flush(entry.path())
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("cannot flush {}", entry.path().display()))?;
+        }
+    }
+    sync_metadata::sync_parent_dir(root)
+}
+
+#[cfg(not(windows))]
+fn open_to_flush(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// Windows flushes only what is open for writing, which a read-only file
+/// refuses.
+#[cfg(windows)]
+fn open_to_flush(path: &Path) -> io::Result<fs::File> {
+    let before = fs::metadata(path)?.permissions();
+    if !before.readonly() {
+        return fs::OpenOptions::new().write(true).open(path);
+    }
+    let mut writable = before.clone();
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    let file = fs::OpenOptions::new().write(true).open(path);
+    fs::set_permissions(path, before)?;
+    file
 }
 
 /// Whether everything in `a` is the same in `b`. False if either is unreadable.
@@ -5085,6 +5128,23 @@ mod tests {
             assert!(!work_dir().join("old").exists());
             assert_eq!(tree(&copy), owned(&[("SKILL.md", "mine")]));
         });
+    }
+
+    // Windows flushes only a file that is open for writing.
+    #[test]
+    fn a_read_only_file_is_flushed_and_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "copy/a.md", "a");
+        let file = dir.path().join("copy/a.md");
+        let set = |readonly| {
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(readonly);
+            fs::set_permissions(&file, permissions).unwrap();
+        };
+        set(true);
+        flush(&dir.path().join("copy")).unwrap();
+        assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        set(false);
     }
 
     // `Notes.md` and `notes.md` are one file on a disk that ignores case.
