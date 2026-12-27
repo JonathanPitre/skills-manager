@@ -1262,7 +1262,8 @@ fn return_aside(folder: &Path, aside: &Aside, saved: &Path) -> Result<()> {
     let target = &aside.target;
     file_watcher::mute_self_writes(target);
     // The rest of a folder that could not be removed whole is only added to.
-    if exists(target)? && !same_tree(target, folder) {
+    let rest = target.is_dir() && !target.is_symlink() && same_tree(target, folder);
+    if exists(target)? && !rest {
         // What a stop left of our own copying, or something new.
         save(target, &aside.copy(saved))?;
     }
@@ -5127,6 +5128,28 @@ mod tests {
             drop(hooked);
             assert!(!work_dir().join("old").exists());
             assert_eq!(tree(&copy), owned(&[("SKILL.md", "mine")]));
+        });
+    }
+
+    // A rename replaces a file, even one edited since it was compared.
+    #[test]
+    fn a_file_in_the_way_of_one_put_back_is_saved() {
+        let pair = Pair::new();
+        pair.on("replica", |_| {
+            let target = pair.agent("replica", "alpha").join("s");
+            write(target.parent().unwrap(), "s", "mine");
+            write(&work_dir(), "agent", "mine");
+            let aside = Aside {
+                target: target.clone(),
+                skill: "s".into(),
+                agent: "alpha".into(),
+                source: PathBuf::new(),
+                edited: false,
+            };
+            let saved = base(&pair).join("replica-saved/s");
+            return_aside(&work_dir().join("agent"), &aside, &saved).unwrap();
+            assert_eq!(fs::read_to_string(target).unwrap(), "mine");
+            assert_eq!(fs::read_to_string(aside.copy(&saved)).unwrap(), "mine");
         });
     }
 
