@@ -380,9 +380,10 @@ fn check(manifest: &Manifest) -> Result<()> {
         );
         check_path(&skill.path)?;
         ensure!(
-            !skill.path.split('/').any(|part| RESERVED_FOLDERS
-                .iter()
-                .any(|reserved| part.eq_ignore_ascii_case(reserved))),
+            !skill
+                .path
+                .split('/')
+                .any(|part| RESERVED_FOLDERS.contains(&path_key(part).as_str())),
             "skill path uses a reserved folder: {}",
             skill.path
         );
@@ -419,9 +420,7 @@ fn check_files(skill: &SkillEntry) -> Result<()> {
     for (path, file) in &skill.files {
         check_path(path)?;
         ensure!(
-            !path
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case(".git")),
+            !path.split('/').any(|part| path_key(part) == ".git"),
             "file path is inside .git: {path}"
         );
         ensure!(
@@ -910,7 +909,13 @@ mod tests {
     #[test]
     fn reserved_library_folders_are_refused() {
         let (_pair, package) = valid();
-        for path in [".git/x", ".Skills-Manager/x", "a/.replica-work"] {
+        for path in [
+            ".git/x",
+            ".Skills-Manager/x",
+            "a/.replica-work",
+            ".\u{17f}kills-manager/x",
+            ".s\u{212a}ills-manager/x",
+        ] {
             let error = refused(&package, |m| m.skills[0].path = path.into());
             assert!(error.contains("reserved"), "{path}: {error}");
         }
