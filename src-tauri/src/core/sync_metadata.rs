@@ -693,7 +693,7 @@ fn ensure_unique_path_keys(skills: &[SkillMetaFile]) -> Result<()> {
     Ok(())
 }
 
-fn relative_skill_path(central_path: &str) -> Result<String> {
+pub(crate) fn relative_skill_path(central_path: &str) -> Result<String> {
     let root = central_repo::skills_dir();
     let path = PathBuf::from(central_path);
     let relative = path

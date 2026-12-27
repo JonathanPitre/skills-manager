@@ -303,6 +303,15 @@ pub fn set_runtime_skills_dir_override(path: Option<PathBuf>) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_base_dir_override() -> Option<PathBuf> {
+    BASE_DIR_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
 pub(crate) fn set_test_base_dir_override(path: Option<PathBuf>) {
     set_runtime_base_dir_override(path);
     set_runtime_skills_dir_override(None);
