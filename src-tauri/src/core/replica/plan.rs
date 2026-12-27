@@ -16,7 +16,7 @@ use crate::core::central_repo;
 use crate::core::scenario_service::deployment_target;
 use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillStore, SkillTargetRecord};
 use crate::core::sync_engine::{self, TargetState};
-use crate::core::sync_metadata::{path_key, relative_skill_path};
+use crate::core::sync_metadata::{path_key, relative_skill_path, sorted_tags};
 use crate::core::tool_adapters::{all_tool_adapters, ToolAdapter};
 use crate::core::tool_service::get_disabled_tools;
 
@@ -90,6 +90,23 @@ pub struct AgentStep {
     pub path: Option<PathBuf>,
     pub action: AgentAction,
     pub save_copy: bool,
+    /// Why a folder that could not be read is blocked.
+    pub reason: Option<String>,
+}
+
+impl AgentStep {
+    /// The step with what was found out about its folder. One that cannot be
+    /// read blocks this agent alone.
+    fn checked(self, save_copy: Result<bool>) -> Self {
+        match save_copy {
+            Ok(save_copy) => Self { save_copy, ..self },
+            Err(err) => Self {
+                action: AgentAction::Blocked,
+                reason: Some(format!("{err:#}")),
+                ..self
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -179,7 +196,7 @@ fn build_for(
                 if *at == key && skill.id != step.local_id {
                     let folder = Path::new(&skill.central_path);
                     let removal = (&*entry.id, &*skill.id, &*skill.name);
-                    library.plan_removals(removal, folder, None, &mut agents)?;
+                    library.plan_removals(removal, folder, None, &mut agents);
                 }
             }
         }
@@ -199,7 +216,7 @@ fn build_for(
         if step.action == Action::Delete {
             let removal = (&*record.source_id, &*record.local_id, &*step.name);
             let folder = library.root.join(&record.path);
-            library.plan_removals(removal, &folder, Some(record), &mut agents)?;
+            library.plan_removals(removal, &folder, Some(record), &mut agents);
         }
         deleted.push(step);
     }
@@ -256,6 +273,7 @@ fn skill_step(entry: &SkillEntry, action: Action) -> ItemStep {
 struct Library {
     root: PathBuf,
     skills: Vec<(String, SkillRecord)>, // by path key
+    tags: HashMap<String, Vec<String>>, // by skill id
     skills_received: Vec<ReceivedSkill>,
     targets: Vec<SkillTargetRecord>,
     adapters: Vec<ToolAdapter>,
@@ -267,6 +285,7 @@ impl Library {
         Ok(Self {
             root: central_repo::skills_dir(),
             skills: skills_by_path(store)?,
+            tags: store.get_tags_map()?,
             skills_received: read_records("skills")?,
             targets: store.get_all_targets()?,
             adapters: all_tool_adapters(store),
@@ -341,10 +360,16 @@ impl Library {
                         .is_some_and(|d| same_files(&d.files, &entry.files));
                     let moved = *home != entry.path;
                     if incoming && !moved {
-                        // An interrupted move has yet to be recorded.
+                        let tags = self.tags.get(&record.local_id);
+                        let tags = tags.map(Vec::as_slice).unwrap_or_default();
+                        let mut rows = self.skills.iter().map(|(_, skill)| skill);
+                        let same = rows
+                            .any(|row| row.id == record.local_id && same_skill(row, tags, entry));
                         let action = match record.path == entry.path {
-                            true => Action::Unchanged,
+                            // An interrupted move has yet to be recorded.
                             false => Action::Adopt,
+                            true if same => Action::Unchanged,
+                            true => Action::Update,
                         };
                         return Ok(ItemStep {
                             save_copy: left,
@@ -559,10 +584,13 @@ impl Library {
                 && (skills.is_empty() || same_preset(preset, skills, &incoming))
             {
                 ItemStep {
-                    // The received preset is left behind for this one.
-                    save_copy: record
-                        .zip(current)
-                        .is_some_and(|(r, (skills, p))| !same_preset(p, skills, &r.preset)),
+                    // An empty one can still have a description or icon of its
+                    // own. The received preset is left behind for this one.
+                    save_copy: preset.description != entry.description
+                        || preset.icon != entry.icon
+                        || record
+                            .zip(current)
+                            .is_some_and(|(r, (skills, p))| !same_preset(p, skills, &r.preset)),
                     ..step(local_id, Action::Adopt)
                 }
             } else if replace.chose(&[&entry.name]) {
@@ -629,6 +657,7 @@ impl Library {
             path,
             action,
             save_copy,
+            reason: None,
         };
 
         // A copy has a file where the library has a link of the user's.
@@ -636,6 +665,53 @@ impl Library {
             let library = scanned(&new).ok().flatten();
             library.is_some_and(|disk| same_files(&disk.files, &entry.files))
                 && sync_engine::copy_is_unedited(target, &new, &[]).unwrap_or(false)
+        };
+
+        // The change for the agent folder at `target`, if it needs one.
+        let decide = |agent: &str, target: &Path| -> Result<Option<(AgentAction, bool)>> {
+            let state = sync_engine::classify_target(target, Some(&new))?;
+            let named = self.rows_at(target).next().is_some();
+            // Unrecorded ignored files are not ours to delete, so they block too.
+            let disk = match state {
+                TargetState::RealDir => Some(
+                    scanned(target)?
+                        .with_context(|| format!("cannot read {}", target.display()))?,
+                ),
+                _ => None,
+            };
+            let matches = |files: &FileMap| {
+                disk.as_ref()
+                    .is_some_and(|d| same_files(&d.files, files) && d.links.is_empty())
+            };
+            // A link's record never lets the deploy replace a real folder.
+            let link_record = state == TargetState::RealDir
+                && named
+                && !self.rows_at(target).any(|row| row.mode == "copy");
+            let ours = named
+                || matches!(state, TargetState::Absent | TargetState::LinkToSource)
+                || (disk.as_ref().is_some_and(|d| d.kept.is_empty())
+                    && (matches(&entry.files) || record.is_some_and(|r| matches(&r.files))));
+            let in_library = sync_engine::is_library_dir(target, "copy", Some(&new))?;
+            if !ours || link_record || in_library {
+                return Ok(Some((AgentAction::Blocked, false)));
+            }
+            let deployed = self.rows_at(target).any(|row| {
+                row.skill_id == local_id
+                    && row.tool == agent
+                    && row.status == "ok"
+                    && match state {
+                        TargetState::LinkToSource => true,
+                        TargetState::RealDir => {
+                            row.mode == "copy" && (matches(&entry.files) || copied(target))
+                        }
+                        _ => false,
+                    }
+            });
+            if deployed {
+                return Ok(None);
+            }
+            let save_copy = self.save_copy(target, &current, record)?;
+            Ok(Some((AgentAction::Deploy, save_copy)))
         };
 
         let mut targets = HashMap::new();
@@ -650,55 +726,21 @@ impl Library {
             };
             let target = deployment_target(adapter, &dir_name, local_id, &recorded);
             targets.insert(agent.as_str(), target.clone());
-
-            let state = sync_engine::classify_target(&target, Some(&new))?;
-            let named = self.rows_at(&target).next().is_some();
-            // Unrecorded ignored files are not ours to delete, so they block too.
-            let disk = match state {
-                TargetState::RealDir => scanned(&target)?,
-                _ => None,
+            let (action, save_copy) = match decide(agent, &target) {
+                Ok(None) => continue,
+                Ok(Some((action, save_copy))) => (action, Ok(save_copy)),
+                Err(err) => (AgentAction::Blocked, Err(err)),
             };
-            let matches = |files: &FileMap| {
-                disk.as_ref()
-                    .is_some_and(|d| same_files(&d.files, files) && d.links.is_empty())
-            };
-            // A link's record never lets the deploy replace a real folder.
-            let link_record = state == TargetState::RealDir
-                && named
-                && !self.rows_at(&target).any(|row| row.mode == "copy");
-            let ours = named
-                || matches!(state, TargetState::Absent | TargetState::LinkToSource)
-                || (disk.as_ref().is_some_and(|d| d.kept.is_empty())
-                    && (matches(&entry.files) || record.is_some_and(|r| matches(&r.files))));
-            let in_library = sync_engine::is_library_dir(&target, "copy", Some(&new))?;
-            if !ours || link_record || in_library {
-                steps.push(step(agent, Some(target), AgentAction::Blocked, false));
-                continue;
-            }
-            let deployed = self.rows_at(&target).any(|row| {
-                row.skill_id == local_id
-                    && row.tool == *agent
-                    && row.status == "ok"
-                    && match state {
-                        TargetState::LinkToSource => true,
-                        TargetState::RealDir => {
-                            row.mode == "copy" && (matches(&entry.files) || copied(&target))
-                        }
-                        _ => false,
-                    }
-            });
-            if !deployed {
-                let save_copy = self.save_copy(&target, &current, record)?;
-                steps.push(step(agent, Some(target), AgentAction::Deploy, save_copy));
-            }
+            steps.push(step(agent, Some(target), action, false).checked(save_copy));
         }
 
         for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
             let path = PathBuf::from(&row.target_path);
             let moved = targets.get(row.tool.as_str()).is_some_and(|t| *t != path);
             if moved || !entry.agents.contains(&row.tool) {
-                let save_copy = self.save_copy(&path, &current, record)?;
-                steps.push(step(&row.tool, Some(path), AgentAction::Remove, save_copy));
+                let save_copy = self.save_copy(&path, &current, record);
+                let step = step(&row.tool, Some(path), AgentAction::Remove, false);
+                steps.push(step.checked(save_copy));
             }
         }
         Ok(())
@@ -707,6 +749,27 @@ impl Library {
     /// Blocks a deploy into a folder that another skill's row records, unless
     /// this plan takes that skill out for every agent there.
     fn block_recorded_folders(&self, steps: &mut [AgentStep]) {
+        // Nor can an agent get a skill while it cannot lose the old folder: it
+        // has one row for each skill.
+        let stuck: HashMap<(String, String), Option<String>> = steps
+            .iter()
+            .filter(|step| step.action == AgentAction::Blocked)
+            .map(|step| {
+                let key = (step.source_id.clone(), step.agent.clone());
+                (key, step.reason.clone())
+            })
+            .collect();
+        for step in steps.iter_mut() {
+            let key = (step.source_id.clone(), step.agent.clone());
+            if let Some(reason) = stuck
+                .get(&key)
+                .filter(|_| step.action == AgentAction::Deploy)
+            {
+                step.action = AgentAction::Blocked;
+                step.save_copy = false;
+                step.reason = reason.clone();
+            }
+        }
         let leaving: HashSet<(String, String, PathBuf)> = steps
             .iter()
             .filter(|step| step.action == AgentAction::Remove)
@@ -749,20 +812,22 @@ impl Library {
         library: &Path,
         record: Option<&ReceivedSkill>,
         steps: &mut Vec<AgentStep>,
-    ) -> Result<()> {
+    ) {
         for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
             let path = PathBuf::from(&row.target_path);
-            steps.push(AgentStep {
+            let save_copy = self.save_copy(&path, library, record);
+            let step = AgentStep {
                 source_id: source_id.to_string(),
                 local_id: local_id.to_string(),
                 skill: name.to_string(),
                 agent: row.tool.clone(),
-                save_copy: self.save_copy(&path, library, record)?,
                 path: Some(path),
                 action: AgentAction::Remove,
-            });
+                save_copy: false,
+                reason: None,
+            };
+            steps.push(step.checked(save_copy));
         }
-        Ok(())
     }
 
     fn rows_at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a SkillTargetRecord> {
@@ -778,8 +843,9 @@ impl Library {
         library: &Path,
         record: Option<&ReceivedSkill>,
     ) -> Result<bool> {
-        if !self.rows_at(target).any(|row| row.mode == "copy")
-            || sync_engine::classify_target(target, None)? != TargetState::RealDir
+        // First, as a link in a folder that cannot be read blocks too.
+        if sync_engine::classify_target(target, None)? != TargetState::RealDir
+            || !self.rows_at(target).any(|row| row.mode == "copy")
             || sync_engine::copy_is_unedited(target, library, &[])?
         {
             return Ok(false);
@@ -892,6 +958,25 @@ pub(super) fn collides(kept: &[String], files: &FileMap) -> bool {
         kept.iter()
             .any(|k| *k == file || inside(k, &file) || inside(&file, k))
     })
+}
+
+/// Whether the row and its tags say what an apply of `entry` writes. `enabled`
+/// is left out: every launch turns it on.
+pub(super) fn same_skill(row: &SkillRecord, tags: &[String], entry: &SkillEntry) -> bool {
+    row.name == entry.name && same_source(row, entry) && same_tags(tags, entry)
+}
+
+pub(super) fn same_source(row: &SkillRecord, entry: &SkillEntry) -> bool {
+    row.source_type == entry.source_type
+        && row.source_ref == entry.source_ref
+        && row.source_subpath == entry.source_subpath
+        && row.source_branch == entry.source_branch
+        && row.source_revision == entry.source_revision
+}
+
+/// Compared as they are stored: trimmed, and each one once.
+pub(super) fn same_tags(tags: &[String], entry: &SkillEntry) -> bool {
+    sorted_tags(tags) == sorted_tags(&entry.tags)
 }
 
 /// Name, description, icon and ordered members, never the sort order.
@@ -1013,6 +1098,10 @@ mod tests {
                 .join("skills")
                 .join(format!("{source_id}.json"));
             state::write_json(&path, &record).unwrap();
+            // An apply also takes on where the source has it from.
+            let mut skill = store.get_skill_by_id(&record.local_id).unwrap().unwrap();
+            skill.source_ref = None;
+            store.upsert_skill(&skill).unwrap();
         });
     }
 
@@ -1414,7 +1503,16 @@ mod tests {
         let pair = Pair::new();
         let (source, local) = both(&pair, "s", &[("SKILL.md", "s")]);
         let names = [
-            "added", "updated", "edited", "same", "adopted", "empty", "differs", "again",
+            "added",
+            "updated",
+            "edited",
+            "same",
+            "adopted",
+            "empty",
+            "described",
+            "drawn",
+            "differs",
+            "again",
         ];
         pair.on("source", |store| {
             for name in names {
@@ -1427,6 +1525,14 @@ mod tests {
             preset(store, "l-same", "same", &[&local]);
             preset(store, "l-adopted", "adopted", &[&local]);
             preset(store, "l-empty", "empty", &[]);
+            preset(store, "l-described", "described", &[]);
+            store
+                .update_scenario("l-described", "described", Some("mine"), None)
+                .unwrap();
+            preset(store, "l-drawn", "drawn", &[]);
+            store
+                .update_scenario("l-drawn", "drawn", None, Some("star"))
+                .unwrap();
             preset(store, "l-differs", "differs", &[&local]);
             store
                 .update_scenario("l-differs", "differs", Some("mine"), None)
@@ -1447,6 +1553,8 @@ mod tests {
             ("same", Unchanged, false),
             ("adopted", Adopt, false),
             ("empty", Adopt, false),
+            ("described", Adopt, true),
+            ("drawn", Adopt, true),
             ("differs", Conflict, false),
             ("again", Unchanged, false),
             ("gone", Delete, false),

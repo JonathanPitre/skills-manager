@@ -16,10 +16,10 @@ use super::files::{file_entry, same_files, FileMap};
 use super::package::{Package, PresetEntry, SkillEntry};
 use super::plan::{
     self, as_received, collides, exists, holds_reason, inside, occupant, places, read_records,
-    scanned, skills_below, skills_by_path, Action, AgentAction, AgentStep, ItemStep, Places, Plan,
-    ReplaceChoice,
+    same_source, same_tags, scanned, skills_below, skills_by_path, Action, AgentAction, AgentStep,
+    ItemStep, Places, Plan, ReplaceChoice,
 };
-use super::state::{self, ReceivedPreset, ReceivedSkill, ReplicaState};
+use super::state::{self, ReceivedPreset, ReceivedSkill, ReplicaState, SourceInfo};
 use crate::core::audit_log::AuditDraft;
 use crate::core::scenario_service::{ownership_key, sync_single_skill_to_tool, DeployIntent};
 use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillStore, SkillTargetRecord};
@@ -100,10 +100,15 @@ pub fn apply(
 fn check_source(store: &SkillStore, package: &Package) -> Result<()> {
     let source = &package.manifest.source;
     if let Some(state) = state::current()?.filter(|state| state.source.id != source.id) {
+        // Two machines can have the same name.
+        let shown = |source: &SourceInfo| {
+            let id: String = source.id.chars().take(8).collect();
+            format!("{} ({id})", source.name)
+        };
         bail!(
             "this library is a replica of {}, not of {}; run `replica leave` first",
-            state.source.name,
-            source.name
+            shown(&state.source),
+            shown(source)
         );
     }
     ensure!(
@@ -131,9 +136,19 @@ fn apply_locked(
         last_applied_at: state::current()?.map_or(0, |state| state.last_applied_at),
     };
     state::write_json(&state_file, &state)?;
+    let copies = saved.clone();
+    let partway = || {
+        let copies = match exists(&copies) {
+            Ok(false) => String::new(),
+            _ => format!("; saved copies are in {}", copies.display()),
+        };
+        format!(
+            "the apply stopped partway: some items may be applied, and Git sync is paused{copies}"
+        )
+    };
     // One skill's file alone would make a launch drop every other skill.
     if !sync_metadata::has_complete_skill_snapshot() {
-        write_metadata(store)?;
+        write_metadata(store).with_context(partway)?;
     }
 
     let run = Run {
@@ -143,7 +158,7 @@ fn apply_locked(
         saved,
         undeployed: RefCell::default(),
     };
-    failed.extend(run.all(&plan)?);
+    failed.extend(run.all(&plan).with_context(partway)?);
 
     let changed = |step: &ItemStep| step.action == Action::Delete || step.action.syncs();
     let agents_changed =
@@ -158,7 +173,7 @@ fn apply_locked(
             .any(|step| changed(step) && step.action != Action::Unchanged)
     {
         state.last_applied_at = chrono::Utc::now().timestamp_millis();
-        state::write_json(&state_file, &state)?;
+        state::write_json(&state_file, &state).with_context(partway)?;
     }
     Ok(ApplyReport {
         dry_run: false,
@@ -222,7 +237,7 @@ impl Run<'_> {
                 (_, Some(entry)) => self.sync_skill(entry, step, &agents).map(Some),
                 (_, None) => continue,
             };
-            let left = recover(&self.saved);
+            let left = recover(self.store, &self.saved);
             lost.extend(left.with_context(|| format!("cannot put back '{}'", step.name))?);
             match done {
                 Ok(None) => {}
@@ -255,7 +270,7 @@ impl Run<'_> {
                 let err = put_back(err, &self.saved)?;
                 note(&agent.skill, err.context(agent.agent.clone()));
             }
-            let left = recover(&self.saved);
+            let left = recover(self.store, &self.saved);
             lost.extend(left.with_context(|| format!("cannot put back '{}'", agent.skill))?);
         }
 
@@ -339,9 +354,18 @@ impl Run<'_> {
             both => both,
         };
 
-        let in_place = matches!(step.action, Action::Unchanged | Action::Adopt)
-            && old.as_ref() == Some(&entry.path)
-            && home.as_ref().map_or(true, |home| *home == entry.path);
+        let holds_incoming = || {
+            let disk = scanned(&self.root.join(&entry.path)).ok().flatten();
+            disk.is_some_and(|disk| same_files(&disk.files, &entry.files))
+        };
+        let in_place = old.as_ref() == Some(&entry.path)
+            && home.as_ref().map_or(true, |home| *home == entry.path)
+            && match step.action {
+                Action::Unchanged | Action::Adopt => true,
+                // Only its name, tags or source changed.
+                Action::Update => holds_incoming(),
+                _ => false,
+            };
         if !in_place {
             self.check_parent(&entry.path)?;
             // Ignored files of another skill inside its folder are not its own.
@@ -369,13 +393,6 @@ impl Run<'_> {
             synced.known.extend(disk.map(|disk| disk.files));
             let (own, replaced): (Vec<&AgentStep>, Vec<_>) =
                 agents.iter().partition(|a| a.local_id == step.local_id);
-            for agent in replaced {
-                let skill = rows.iter().find(|(_, skill)| skill.id == agent.local_id);
-                let (_, skill) = skill.context("the skill it replaces is gone")?;
-                self.leave(agent, Path::new(&skill.central_path), &synced.known)
-                    .with_context(|| agent.agent.clone())?;
-            }
-
             let moves = home.as_ref().is_some_and(|home| *home != entry.path);
             let source = library.unwrap_or_else(|| self.root.join(&entry.path));
             let new = match in_place {
@@ -386,7 +403,12 @@ impl Run<'_> {
                 let mut own = own.iter();
                 own.any(|a| a.agent == agent && a.action == AgentAction::Deploy)
             };
+            let renamed = moves || record.is_some_and(|r| r.path != entry.path);
             for agent in &own {
+                let unread = agent.action == AgentAction::Blocked && agent.reason.is_some();
+                if unread && renamed && entry.agents.contains(&agent.agent) {
+                    self.mark_leaving(agent)?;
+                }
                 let removes = agent.action == AgentAction::Remove;
                 let moved = moves && agent.action == AgentAction::Deploy;
                 if !removes && !(moved && self.recorded(agent)?.is_some()) {
@@ -402,6 +424,25 @@ impl Run<'_> {
                     if removes && entry.agents.contains(&agent.agent) {
                         self.mark_leaving(agent)?;
                     }
+                    synced.stuck.push((agent.agent.clone(), err));
+                }
+            }
+            // Last, as an agent has one row for each skill: what one cannot
+            // lose becomes the row of the skill that takes over.
+            for agent in replaced {
+                let skill = rows.iter().find(|(_, skill)| skill.id == agent.local_id);
+                let (_, skill) = skill.context("the skill it replaces is gone")?;
+                let blocked = agent.action == AgentAction::Blocked;
+                let left = match blocked {
+                    true => Err(blocked_error(agent)),
+                    false => self.leave(agent, Path::new(&skill.central_path), &synced.known),
+                };
+                let Err(err) = left else { continue };
+                let rows = self.store.get_targets_for_skill(&step.local_id)?;
+                if rows.iter().any(|row| row.tool == agent.agent) {
+                    return Err(err.context(agent.agent.clone()));
+                }
+                if !blocked {
                     synced.stuck.push((agent.agent.clone(), err));
                 }
             }
@@ -594,10 +635,20 @@ impl Run<'_> {
             let mut known = vec![record.files.clone()];
             known.extend(scanned(&source).ok().flatten().map(|disk| disk.files));
             // One that stays would lose its row with the skill's, so the skill
-            // stays too.
+            // stays too, but only for that agent.
+            let mut stuck = Vec::new();
             for agent in agents {
-                self.leave(agent, &source, &known)
-                    .with_context(|| agent.agent.clone())?;
+                let left = match agent.action {
+                    AgentAction::Blocked => Err(blocked_error(agent)),
+                    _ => self.leave(agent, &source, &known),
+                };
+                if let Err(err) = left {
+                    stuck.push(format!("{}: {err:#}", agent.agent));
+                }
+            }
+            if !stuck.is_empty() {
+                self.undeployed.take();
+                bail!(stuck.join("; "));
             }
         }
         if folder && !foreign {
@@ -629,7 +680,24 @@ impl Run<'_> {
         for skill in self.store.get_all_skills()? {
             let here = relative_skill_path(&skill.central_path).is_ok_and(|p| path_key(&p) == key);
             if here && skill.id != *id {
-                self.store.delete_skill(&skill.id)?;
+                // Its presets can only go to a row, and one path has one row.
+                let missing = self.store.get_skill_by_id(id)?.is_none();
+                let mut row = skill.clone();
+                row.id = id.clone();
+                row.central_path = work_dir().join("new").to_string_lossy().into_owned();
+                if missing {
+                    self.store.upsert_skill(&row)?;
+                }
+                for mut target in self.store.get_targets_for_skill(&skill.id)? {
+                    target.skill_id = id.clone();
+                    target.status = plan::LEAVING.to_string();
+                    self.store.insert_target(&target)?;
+                }
+                self.store.replace_skill(&skill.id, id)?;
+                if missing {
+                    row.central_path = skill.central_path;
+                    self.store.upsert_skill(&row)?;
+                }
                 replaced = true;
             }
         }
@@ -639,13 +707,7 @@ impl Run<'_> {
         }
 
         let previous = self.store.get_skill_by_id(id)?;
-        let checked = previous.as_ref().filter(|p| {
-            p.source_type == entry.source_type
-                && p.source_ref == entry.source_ref
-                && p.source_subpath == entry.source_subpath
-                && p.source_branch == entry.source_branch
-                && p.source_revision == entry.source_revision
-        });
+        let checked = previous.as_ref().filter(|p| same_source(p, entry));
         let now = chrono::Utc::now().timestamp_millis();
         let mut row = SkillRecord {
             id: id.clone(),
@@ -660,7 +722,7 @@ impl Run<'_> {
             remote_revision: checked.and_then(|p| p.remote_revision.clone()),
             central_path: folder.to_string_lossy().into_owned(),
             content_hash: Some(content_hash::hash_directory(&folder)?),
-            enabled: entry.enabled,
+            enabled: previous.as_ref().map_or(entry.enabled, |p| p.enabled),
             created_at: previous.as_ref().map_or(now, |p| p.created_at),
             updated_at: previous.as_ref().map_or(now, |p| p.updated_at),
             status: "ok".to_string(),
@@ -674,9 +736,8 @@ impl Run<'_> {
         }
         reached("skill row");
 
-        let mut tags = self.store.get_tags_map()?.remove(id).unwrap_or_default();
-        tags.sort();
-        if tags != entry.tags {
+        let tags = self.store.get_tags_map()?.remove(id).unwrap_or_default();
+        if !same_tags(&tags, entry) {
             self.store.set_tags_for_skill(id, &entry.tags)?;
         }
         reached("tags");
@@ -998,6 +1059,10 @@ impl Run<'_> {
     }
 }
 
+fn blocked_error(step: &AgentStep) -> anyhow::Error {
+    anyhow!(step.reason.clone().unwrap_or_else(|| "blocked".to_string()))
+}
+
 /// Whether the agent folder at `target` is what a deploy of `source` makes.
 fn deployed_from(target: &Path, source: &Path) -> bool {
     match sync_engine::classify_target(target, Some(source)) {
@@ -1195,7 +1260,7 @@ pub(super) fn finish_stopped(store: &SkillStore, saved: &Path) -> Result<Option<
     if !exists(&work_dir())? {
         return Ok(None);
     }
-    let lost = recover(saved)?;
+    let lost = recover(store, saved)?;
     // The launch dropped the row of a skill whose folder was missing.
     sync_metadata::reindex_from_metadata_unlocked(store)?;
     Ok(lost)
@@ -1204,7 +1269,7 @@ pub(super) fn finish_stopped(store: &SkillStore, saved: &Path) -> Result<Option<
 /// Puts back or saves the folders a stopped apply left in `.replica-work`.
 /// Never deletes one that holds anything of the user's. Returns the agent folder
 /// that could not be put back.
-pub(super) fn recover(saved: &Path) -> Result<Option<Failure>> {
+pub(super) fn recover(store: &SkillStore, saved: &Path) -> Result<Option<Failure>> {
     let lost = settle(saved)?;
     let work = work_dir();
     let old = work.join("old");
@@ -1214,7 +1279,7 @@ pub(super) fn recover(saved: &Path) -> Result<Option<Failure>> {
         .ok()
         .and_then(|body| serde_json::from_slice(&body).ok());
     match &journal {
-        Some(journal) => recover_folder(&work, journal, saved)?,
+        Some(journal) => recover_folder(store, &work, journal, saved)?,
         None if exists(&old)? => drop(save(&old, &saved.join("skills").join("unknown"))?),
         None => {}
     }
@@ -1223,12 +1288,42 @@ pub(super) fn recover(saved: &Path) -> Result<Option<Failure>> {
         if exists(&note)? {
             fs::remove_file(&note)?;
         }
+        unlock(&work);
         fs::remove_dir_all(&work).with_context(|| format!("cannot remove {}", work.display()))?;
     }
     Ok(lost)
 }
 
-fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
+/// Lets everything in `path` be removed. Never follows a link. What cannot be
+/// changed is left for the removal to report.
+fn unlock(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    // On Unix only the folder decides, and a file may have other hard links.
+    if meta.is_symlink() || (cfg!(unix) && !meta.is_dir()) {
+        return;
+    }
+    let mut allowed = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        allowed.set_mode(allowed.mode() | 0o700);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    allowed.set_readonly(false);
+    if allowed != meta.permissions() {
+        let _ = fs::set_permissions(path, allowed);
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            unlock(&entry.path());
+        }
+    }
+}
+
+fn recover_folder(store: &SkillStore, work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
     let root = central_repo::skills_dir();
     let old = work.join("old");
     let was = root.join(&journal.old);
@@ -1238,7 +1333,7 @@ fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
         // The skill is at its new path, so its metadata must not say the old
         // one: a launch would drop its row, and with it its own presets.
         if placed && !exists(&work.join("new"))? {
-            move_metadata(journal, new)?;
+            move_metadata(store, journal, new)?;
         }
     }
     if !exists(&old)? {
@@ -1257,7 +1352,7 @@ fn recover_folder(work: &Path, journal: &Journal, saved: &Path) -> Result<()> {
 }
 
 /// Tells the metadata that the skill moved from the old folder to `new`.
-fn move_metadata(journal: &Journal, new: &str) -> Result<()> {
+fn move_metadata(store: &SkillStore, journal: &Journal, new: &str) -> Result<()> {
     let folder = sync_metadata::metadata_dir().join("skills");
     let read = |file: &Path| -> Option<SkillMetaFile> {
         serde_json::from_slice(&fs::read(file).ok()?).ok()
@@ -1271,10 +1366,13 @@ fn move_metadata(journal: &Journal, new: &str) -> Result<()> {
         return Ok(());
     };
     // Two files with one path stop the next launch, so the skill that gave way
-    // goes first.
+    // goes first, once its note and presets are passed on.
     for file in fs::read_dir(&folder)? {
         let file = file?.path();
-        if file != own && read(&file).is_some_and(|other| path_key(&other.path) == key) {
+        let other = read(&file).filter(|other| file != own && path_key(&other.path) == key);
+        if let Some(other) = other {
+            store.move_note(&other.skill_id, &journal.local_id)?;
+            sync_metadata::copy_memberships(&other.skill_id, &journal.local_id)?;
             fs::remove_file(&file)?;
         }
     }
@@ -2642,6 +2740,97 @@ mod tests {
         }
     }
 
+    fn note(pair: &Pair, id: &str, note: &str) {
+        pair.on("replica", |store| {
+            store.set_note_for_skill(id, note).unwrap()
+        });
+    }
+
+    fn notes(pair: &Pair) -> Vec<(String, String)> {
+        let notes = pair.on("replica", |store| store.get_notes_map().unwrap());
+        notes.into_iter().collect()
+    }
+
+    #[test]
+    fn a_local_skill_that_gives_way_leaves_its_presets_and_note() {
+        let cases = [
+            ("v1", None, "local"),
+            ("mine", None, "local"),
+            ("v1", Some("own"), "own / local"),
+            ("v1", Some("local"), "local"),
+        ];
+        // The received skill moves to `t`, and may have lost its row here.
+        for (body, own, expected) in cases {
+            for missing in [false, true] {
+                let at = format!("{body} {own:?} {missing}");
+                let pair = Pair::new();
+                let id = pair.skill("source", "s", V1);
+                let b = pair.skill("source", "b", &[("SKILL.md", "b")]);
+                sync(&pair);
+                let local = pair.skill("replica", "t", &[("SKILL.md", body), V1[1]]);
+                preset(&pair, "replica", "both", "both", &[&local, &b, &id]);
+                preset(&pair, "replica", "own", "own", &[&local, &b]);
+                note(&pair, &local, "local");
+                own.iter().for_each(|own| note(&pair, &id, own));
+                if missing {
+                    pair.on("replica", |store| {
+                        fs::remove_dir_all(pair.library("replica").join("s")).unwrap();
+                        store.delete_skill(&id).unwrap();
+                        sync_metadata::write_all_from_db(store).unwrap();
+                    });
+                }
+                move_skill(&pair, "source", &id, "t");
+                let report = sync_with(&pair, &all());
+                let action = match body {
+                    "v1" => Action::Adopt,
+                    _ => Action::Replace,
+                };
+                assert!(actions(&report).contains(&action), "{at}");
+                let both = match missing {
+                    true => vec![id.clone(), b.clone()],
+                    false => vec![b.clone(), id.clone()],
+                };
+                let kept = [
+                    ("both".into(), "both".into(), both),
+                    ("own".into(), "own".into(), vec![id.clone(), b]),
+                ];
+                assert_eq!(presets(&pair), kept, "{at}");
+                assert_eq!(notes(&pair), [(id, expected.to_string())], "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_loses_no_preset_or_note_of_a_skill_that_gives_way() {
+        // The paths of the received skill before and after, and of the local one.
+        for (from, to) in [("s", "t"), ("s", "s/t"), ("t/s", "t")] {
+            for body in ["v1", "mine"] {
+                stopped_anywhere(
+                    |pair| {
+                        let id = pair.skill("source", "x", V1);
+                        move_skill(pair, "source", &id, from);
+                        sync(pair);
+                        let local = pair.skill("replica", to, &[("SKILL.md", body), V1[1]]);
+                        preset(pair, "replica", "own", "own", &[&local]);
+                        note(pair, &local, "local");
+                        note(pair, &id, "received");
+                        move_skill(pair, "source", &id, "z");
+                        move_skill(pair, "source", &id, to);
+                    },
+                    |pair, point| {
+                        let at = format!("{from} {to} {body} {point}");
+                        let rows = rows(pair);
+                        let (_, id) = rows.iter().find(|(path, _)| path == to).expect(&at);
+                        let own = ("own".into(), "own".into(), vec![id.clone()]);
+                        assert_eq!(presets(pair), [own], "{at}");
+                        let note = (id.clone(), "received / local".to_string());
+                        assert_eq!(notes(pair), [note], "{at}");
+                    },
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_missing_folder_is_added_to_its_own_row() {
         let pair = Pair::new();
@@ -3860,6 +4049,293 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_leave_that_fails_still_names_the_agent_copy_it_cannot_put_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let pair = Pair::new();
+        given(&pair, "copy", &["alpha"]);
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        stop_at(&pair, &pair.package(), "agent folder set aside");
+        let _faulty = faults(&pair, &["other disk", "put back"]);
+        pair.on("replica", |store| {
+            let records = state::dir().join("skills");
+            let mode =
+                |mode| fs::set_permissions(&records, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o555);
+            // Root removes it anyway.
+            let root = fs::File::create(records.join("probe")).is_ok();
+            let left = state::leave(store);
+            if records.exists() {
+                mode(0o755);
+            }
+            if root {
+                return;
+            }
+            let err = format!("{:#}", left.err().unwrap());
+            assert!(err.contains("cannot remove"), "{err}");
+            assert!(err.contains("cannot put back"), "{err}");
+        });
+    }
+
+    #[test]
+    fn an_apply_that_stops_partway_says_what_to_expect() {
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        sync(&pair);
+        edit(&pair, "replica", "s", "SKILL.md", "mine");
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        let package = pair.package();
+        let metadata = pair.on("replica", |_| sync_metadata::metadata_dir());
+        let hooked = hook(move |at| {
+            if at == "preset rows" {
+                fs::remove_dir_all(&metadata).unwrap();
+                fs::write(&metadata, "").unwrap();
+            }
+        });
+        let err = pair.on("replica", |store| {
+            apply(store, &package, &all(), false).err().unwrap()
+        });
+        drop(hooked);
+        let shown = err.to_string();
+        assert!(shown.contains("stopped partway"), "{shown}");
+        assert!(shown.contains("Git sync is paused"), "{shown}");
+        let place = base(&pair).join("replica-saved");
+        assert!(shown.contains(&*place.to_string_lossy()), "{shown}");
+        assert!(err.chain().count() > 1, "{err:#}");
+    }
+
+    #[test]
+    fn a_change_of_details_alone_touches_no_folder() {
+        type Change = fn(&Pair, &str);
+        fn tag(pair: &Pair, machine: &str, id: &str) {
+            pair.on(machine, |store| {
+                store.set_tags_for_skill(id, &["tag".into()]).unwrap();
+                sync_metadata::write_all_from_db(store).unwrap();
+            });
+        }
+        fn row(pair: &Pair, machine: &str, id: &str, change: fn(&mut SkillRecord)) {
+            pair.on(machine, |store| {
+                let mut skill = store.get_skill_by_id(id).unwrap().unwrap();
+                change(&mut skill);
+                store.upsert_skill(&skill).unwrap();
+                sync_metadata::write_all_from_db(store).unwrap();
+            });
+        }
+        fn git(skill: &mut SkillRecord) {
+            skill.source_type = "git".into();
+            skill.source_ref = Some("https://example.com/s.git".into());
+            skill.source_branch = Some("main".into());
+            skill.source_revision = Some("abc".into());
+        }
+        let changes: [(&str, Change); 6] = [
+            ("tag there", |p, id| tag(p, "source", id)),
+            ("tag here", |p, id| tag(p, "replica", id)),
+            ("name there", |p, id| {
+                row(p, "source", id, |skill| skill.name = "new".into())
+            }),
+            ("name here", |p, id| {
+                row(p, "replica", id, |skill| skill.name = "new".into())
+            }),
+            ("source there", |p, id| row(p, "source", id, git)),
+            ("source here", |p, id| row(p, "replica", id, git)),
+        ];
+        for mode in MODES {
+            for (what, change) in changes {
+                let at = format!("{mode} {what}");
+                let pair = Pair::new();
+                let id = given(&pair, mode, &["alpha"]);
+                change(&pair, &id);
+                let hooked = hook(|at| assert!(at != "first rename" && !at.contains("agent")));
+                let report = sync(&pair);
+                drop(hooked);
+                assert_eq!(actions(&report), [Action::Update], "{at}");
+                assert_eq!(outcomes(&report), [], "{at}");
+                assert_eq!(saved(&pair), [], "{at}");
+                let details = |machine| {
+                    pair.on(machine, |store| {
+                        let skill = store.get_skill_by_id(&id).unwrap().unwrap();
+                        let tags = store.get_tags_map().unwrap().remove(&id);
+                        (skill.name, skill.source_type, skill.source_revision, tags)
+                    })
+                };
+                assert_eq!(details("replica"), details("source"), "{at}");
+                assert_eq!(actions(&sync(&pair)), [Action::Unchanged], "{at}");
+            }
+        }
+    }
+
+    /// Makes alpha's folder one that cannot be read, runs `check`, and undoes it.
+    fn unread(pair: &Pair, way: &str, check: impl FnOnce()) {
+        let alpha = pair.agent("replica", "alpha");
+        let aside = alpha.with_file_name("alpha-aside");
+        #[cfg(unix)]
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&alpha, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        match way {
+            // The skills folder is a file.
+            "file" => {
+                fs::rename(&alpha, &aside).unwrap();
+                fs::write(&alpha, "").unwrap();
+                check();
+                fs::remove_file(&alpha).unwrap();
+                fs::rename(&aside, &alpha).unwrap();
+            }
+            #[cfg(unix)]
+            _ => {
+                mode(0o000);
+                // Root reads it anyway.
+                if fs::read_dir(&alpha).is_err() {
+                    check();
+                }
+                mode(0o755);
+            }
+            #[cfg(not(unix))]
+            _ => {}
+        }
+    }
+
+    /// Alpha is blocked with a reason, in the preview and in the apply.
+    fn alpha_unread(pair: &Pair, package: &Path, at: &str) -> ApplyReport {
+        let shown = |report: &ApplyReport| serde_json::to_value(&report.plan.agents).unwrap();
+        let preview = run(pair, package, &all(), true);
+        let report = run(pair, package, &all(), false);
+        assert_eq!(shown(&preview), shown(&report), "{at}");
+        let mut steps = report.plan.agents.iter().filter(|a| a.agent == "alpha");
+        assert!(steps.clone().next().is_some(), "{at}");
+        assert!(
+            steps.all(|a| a.action == AgentAction::Blocked && a.reason.is_some()),
+            "{at}: {}",
+            shown(&report)
+        );
+        report
+    }
+
+    #[test]
+    fn an_agent_folder_that_cannot_be_read_blocks_that_agent_alone() {
+        for (way, mode) in [
+            ("file", "copy"),
+            ("file", "symlink"),
+            ("mode", "copy"),
+            ("mode", "symlink"),
+        ] {
+            for case in ["updated", "taken", "renamed"] {
+                let at = format!("{way} {mode} {case}");
+                let pair = Pair::new();
+                let id = given(&pair, mode, &["alpha", "beta"]);
+                let name = if case == "renamed" { "t" } else { "s" };
+                match case {
+                    "taken" => take(&pair, "source", &id, "alpha"),
+                    "renamed" => {
+                        move_skill(&pair, "source", &id, "t");
+                        give(&pair, "source", &id, "alpha");
+                        give(&pair, "source", &id, "beta");
+                    }
+                    _ => {}
+                }
+                edit(&pair, "source", name, "SKILL.md", "v2");
+                let package = pair.package();
+                unread(&pair, way, || {
+                    // The second one finds the skill already in its new place.
+                    for _ in 0..2 {
+                        let report = alpha_unread(&pair, &package, &at);
+                        assert_eq!(messages(&report), [""; 0], "{at}");
+                        assert_eq!(seen(&pair, "beta", name).unwrap(), "v2", "{at}");
+                        assert_eq!(names(&pair, "beta"), [name], "{at}");
+                    }
+                });
+                assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+                let left: &[&str] = if case == "taken" { &[] } else { &[name] };
+                assert_eq!(names(&pair, "alpha"), left, "{at}");
+                if case != "taken" {
+                    assert_eq!(seen(&pair, "alpha", name).unwrap(), "v2", "{at}");
+                }
+                assert_eq!(targets(&pair).len(), 1 + left.len(), "{at}");
+                assert!(targets(&pair).iter().all(|row| row.3 == "ok"), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deleted_skill_stays_only_for_the_agent_that_cannot_be_read() {
+        for way in ["file", "mode"] {
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            let id = given(&pair, "copy", &["alpha", "beta"]);
+            remove_on_source(&pair, &id);
+            let package = pair.package();
+            unread(&pair, way, || {
+                let report = alpha_unread(&pair, &package, way);
+                let messages = messages(&report);
+                assert_eq!(messages.len(), 1, "{way}: {messages:?}");
+                assert!(messages[0].starts_with("s: alpha: "), "{messages:?}");
+                assert_eq!(names(&pair, "beta"), [""; 0], "{way}");
+                assert_eq!(targets(&pair), [target(&id, "alpha", "copy")]);
+                assert_eq!(row_paths(&pair), ["other", "s"]);
+            });
+            assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+            assert_eq!(names(&pair, "alpha"), [""; 0], "{way}");
+            assert_eq!(row_paths(&pair), ["other"]);
+        }
+    }
+
+    #[test]
+    fn a_skill_that_gives_way_leaves_the_unread_agent_to_the_next_apply() {
+        for way in ["file", "mode"] {
+            let pair = Pair::new();
+            let id = given(&pair, "copy", &["beta"]);
+            let local = pair.skill("replica", "t", &[("SKILL.md", "mine")]);
+            give(&pair, "replica", &local, "alpha");
+            move_skill(&pair, "source", &id, "t");
+            give(&pair, "source", &id, "beta");
+            let package = pair.package();
+            unread(&pair, way, || {
+                let report = alpha_unread(&pair, &package, way);
+                assert_eq!(messages(&report), [""; 0], "{way}");
+                assert_eq!(names(&pair, "beta"), ["t"], "{way}");
+            });
+            assert_eq!(names(&pair, "alpha"), ["t"], "{way}");
+            assert_eq!(messages(&run(&pair, &package, &all(), false)), [""; 0]);
+            assert_eq!(names(&pair, "alpha"), [""; 0], "{way}");
+            assert_eq!(targets(&pair), [target(&id, "beta", "copy")], "{way}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_folders_left_by_a_stop_are_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let pair = Pair::new();
+        pair.skill("source", "s", V1);
+        sync(&pair);
+        let work = pair.library("replica").join(".replica-work");
+        let outside = base(&pair).join("outside");
+        write(&outside, "file", "x");
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for sub in ["gone/x/sub", "new/sub"] {
+            let sub = work.join(sub);
+            write(&sub, "deep/file", "x");
+            std::os::unix::fs::symlink(&outside, sub.join("link")).unwrap();
+            mode(&sub.join("deep"), 0o000);
+            mode(&sub, 0o555);
+        }
+        mode(&outside, 0o555);
+        let package = pair.package();
+        let done = pair.on("replica", |store| {
+            apply(store, &package, &all(), false).map(|report| messages(&report))
+        });
+        let kept = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        mode(&outside, 0o755);
+        assert_eq!(done.unwrap(), [""; 0]);
+        assert!(!work.exists());
+        assert_eq!(kept, 0o555);
+        assert!(outside.join("file").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_read_only_folder_in_a_copy_on_another_disk_fails_alone() {
@@ -4083,6 +4559,7 @@ mod tests {
         let pair = Pair::new();
         pair.skill("source", "s", V1);
         sync(&pair);
+        let id = pair.on("replica", |_| state::current().unwrap().unwrap().source.id);
         let before = tree(&base(&pair));
         pair.on("source", |store| {
             store
@@ -4098,6 +4575,13 @@ mod tests {
             });
             assert!(refused.1.contains(&refused.0), "{}", refused.1);
             assert!(refused.1.contains("replica leave"), "{}", refused.1);
+            // Both machines have the same name here.
+            assert!(refused.1.contains("(someone-)"), "{}", refused.1);
+            assert!(
+                refused.1.contains(&format!("({})", &id[..8])),
+                "{}",
+                refused.1
+            );
         }
         assert_eq!(tree(&base(&pair)), before);
     }
@@ -4266,11 +4750,11 @@ mod tests {
     #[test]
     fn a_folder_without_a_readable_journal_is_saved() {
         let pair = Pair::new();
-        pair.on("replica", |_| {
+        pair.on("replica", |store| {
             write(&work_dir(), "old/SKILL.md", "mine");
             write(&work_dir(), "journal.json", "{");
             let saved = base(&pair).join("replica-saved/now");
-            recover(&saved).unwrap();
+            recover(store, &saved).unwrap();
             assert!(!work_dir().exists());
             assert_eq!(tree(&saved), owned(&[("skills/unknown/SKILL.md", "mine")]));
         });
