@@ -32,15 +32,16 @@ pub struct IgnoreRules {
 
 impl IgnoreRules {
     pub fn from_dir(skill: &Path) -> Result<Self> {
-        canonical_dir(skill)?;
+        // A linked root does not count as a folder to walkdir, so walk its target.
+        let root = canonical_dir(skill)?;
         let mut rules = Self::default();
-        let mut walk = WalkDir::new(skill).into_iter();
+        let mut walk = WalkDir::new(&root).into_iter();
         while let Some(entry) = walk.next() {
             let entry = entry?;
             if !entry.file_type().is_dir() {
                 continue;
             }
-            let relative = relative_path(skill, entry.path())?;
+            let relative = relative_path(&root, entry.path())?;
             if entry.depth() > 0 {
                 let name = entry.file_name().to_string_lossy();
                 if name == ".git" || is_regenerable(&name) || rules.is_ignored(&relative, true) {
@@ -425,6 +426,21 @@ mod tests {
         let s = scanned(dir.path());
         assert_eq!(keys(&s.files), ["drop.md", "rules"]);
         assert_eq!(s.links, [".gitignore"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_folder_keeps_its_rules() {
+        let dir = skill(&[
+            ("real/.gitignore", ".env\n"),
+            ("real/.env", "secret"),
+            ("real/SKILL.md", "s"),
+        ]);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let s = scanned(&link);
+        assert_eq!(keys(&s.files), [".gitignore", "SKILL.md"]);
+        assert_eq!(s.kept, [".env"]);
     }
 
     #[cfg(unix)]
