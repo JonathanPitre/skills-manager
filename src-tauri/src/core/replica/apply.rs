@@ -4170,9 +4170,14 @@ mod tests {
         let alpha = pair.agent("replica", "alpha");
         let aside = alpha.with_file_name("alpha-aside");
         #[cfg(unix)]
+        let place = match way {
+            "skill" => alpha.join("s"),
+            _ => alpha.clone(),
+        };
+        #[cfg(unix)]
         let mode = |mode| {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&alpha, fs::Permissions::from_mode(mode)).unwrap()
+            fs::set_permissions(&place, fs::Permissions::from_mode(mode)).unwrap()
         };
         match way {
             // The skills folder is a file.
@@ -4187,7 +4192,7 @@ mod tests {
             _ => {
                 mode(0o000);
                 // Root reads it anyway.
-                if fs::read_dir(&alpha).is_err() {
+                if fs::read_dir(&place).is_err() {
                     check();
                 }
                 mode(0o755);
@@ -4220,6 +4225,7 @@ mod tests {
             ("file", "symlink"),
             ("mode", "copy"),
             ("mode", "symlink"),
+            ("skill", "copy"),
         ] {
             for case in ["updated", "taken", "renamed"] {
                 let at = format!("{way} {mode} {case}");
