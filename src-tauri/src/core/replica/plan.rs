@@ -1,0 +1,1305 @@
+//! Every change an apply would make, decided without writing anything.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use super::files::{same_files, scan, FileMap, IgnoreRules, Scan};
+use super::package::{unsupported, Package, PresetEntry, SkillEntry};
+use super::state::{self, ReceivedPreset, ReceivedSkill, SourceInfo};
+use crate::core::central_repo;
+use crate::core::scenario_service::deployment_target;
+use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillStore, SkillTargetRecord};
+use crate::core::sync_engine::{self, TargetState};
+use crate::core::sync_metadata::{path_key, relative_skill_path};
+use crate::core::tool_adapters::{all_tool_adapters, ToolAdapter};
+use crate::core::tool_service::get_disabled_tools;
+
+/// What the user chose to overwrite.
+#[derive(Default)]
+pub struct ReplaceChoice {
+    pub all: bool,
+    pub names: Vec<String>, // skill or preset name, or skill path
+}
+
+impl ReplaceChoice {
+    fn chose(&self, names: &[&str]) -> bool {
+        self.all || self.names.iter().any(|name| names.contains(&name.as_str()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Add,
+    Update,
+    Adopt,
+    Unchanged,
+    Conflict,
+    Replace,
+    Delete,
+    Unsupported,
+}
+
+impl Action {
+    /// Whether the source's version ends up on the replica.
+    fn syncs(&self) -> bool {
+        !matches!(
+            self,
+            Action::Conflict | Action::Delete | Action::Unsupported
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAction {
+    Deploy,
+    Remove,
+    Unavailable,
+    Blocked,
+}
+
+#[derive(Serialize)]
+pub struct ItemStep {
+    pub source_id: String,
+    pub local_id: String,
+    pub name: String,
+    pub path: Option<String>, // None for a preset
+    pub action: Action,
+    pub save_copy: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AgentStep {
+    pub source_id: String,
+    pub skill: String,
+    pub agent: String,
+    pub path: Option<PathBuf>,
+    pub action: AgentAction,
+    pub save_copy: bool,
+}
+
+#[derive(Serialize)]
+pub struct Plan {
+    pub source: SourceInfo,
+    pub skills: Vec<ItemStep>,
+    pub presets: Vec<ItemStep>,
+    pub agents: Vec<AgentStep>,
+}
+
+/// Reads only. A folder or record that cannot be read is an error.
+pub fn build(store: &SkillStore, package: &Package, replace: &ReplaceChoice) -> Result<Plan> {
+    let ignores_case = cfg!(any(windows, target_os = "macos"));
+    build_for(store, package, replace, cfg!(windows), ignores_case)
+}
+
+fn build_for(
+    store: &SkillStore,
+    package: &Package,
+    replace: &ReplaceChoice,
+    windows: bool,
+    ignores_case: bool,
+) -> Result<Plan> {
+    let manifest = &package.manifest;
+    for name in &replace.names {
+        ensure!(
+            manifest
+                .skills
+                .iter()
+                .any(|s| &s.name == name || &s.path == name)
+                || manifest.presets.iter().any(|p| &p.name == name),
+            "nothing in the package is called '{name}'"
+        );
+    }
+    let library = Library::read(store)?;
+
+    let ids: HashSet<&str> = manifest.skills.iter().map(|s| s.id.as_str()).collect();
+    let received = own_records(
+        &library.skills_received,
+        manifest
+            .skills
+            .iter()
+            .map(|s| (s.id.as_str(), path_key(&s.path))),
+        |r| (r.source_id.as_str(), path_key(&r.path)),
+    );
+    let mut skills = Vec::new();
+    for entry in &manifest.skills {
+        let record = received.get(entry.id.as_str()).copied();
+        let unsupported = unsupported(entry, windows, ignores_case);
+        skills.push(match unsupported {
+            Some(reason) => ItemStep {
+                local_id: record.map_or(&entry.id, |r| &r.local_id).clone(),
+                reason: Some(reason),
+                ..skill_step(entry, Action::Unsupported)
+            },
+            None => library.plan_skill(entry, record, &manifest.skills, replace)?,
+        });
+    }
+
+    // The local id of every skill that is, or stays, under the source.
+    let members: HashMap<&str, &str> = manifest
+        .skills
+        .iter()
+        .zip(&skills)
+        .filter_map(|(entry, step)| {
+            let id = entry.id.as_str();
+            if step.action.syncs() {
+                Some((id, step.local_id.as_str()))
+            } else {
+                received.get(id).map(|r| (id, r.local_id.as_str()))
+            }
+        })
+        .collect();
+    let presets = library.plan_presets(store, &manifest.presets, &members, replace)?;
+
+    let mut agents = Vec::new();
+    for (entry, step) in manifest.skills.iter().zip(&skills) {
+        if step.action.syncs() {
+            let record = received.get(entry.id.as_str()).copied();
+            library.plan_agents(entry, &step.local_id, record, &mut agents)?;
+        }
+    }
+
+    let taken: HashSet<&str> = received.values().map(|r| r.source_id.as_str()).collect();
+    for record in &library.skills_received {
+        let id = record.source_id.as_str();
+        if ids.contains(id) || taken.contains(id) {
+            continue;
+        }
+        let step = library.plan_delete(record)?;
+        library.plan_removals(record, &step.name, &mut agents)?;
+        skills.push(step);
+    }
+
+    Ok(Plan {
+        source: manifest.source.clone(),
+        skills,
+        presets,
+        agents,
+    })
+}
+
+/// Each manifest id's received record. An id without one takes over a record the
+/// manifest no longer lists but that holds its path or name: the source deleted
+/// that one and made it again.
+fn own_records<'a, 'm, R>(
+    records: &'a [R],
+    manifest: impl Iterator<Item = (&'m str, String)> + Clone,
+    key: impl Fn(&R) -> (&str, String),
+) -> HashMap<&'m str, &'a R> {
+    let ids: HashSet<&str> = manifest.clone().map(|(id, _)| id).collect();
+    manifest
+        .filter_map(|(id, place)| {
+            let record = records.iter().find(|r| key(r).0 == id).or_else(|| {
+                records.iter().find(|r| {
+                    let (old, held) = key(r);
+                    !ids.contains(old) && held == place
+                })
+            })?;
+            Some((id, record))
+        })
+        .collect()
+}
+
+fn skill_step(entry: &SkillEntry, action: Action) -> ItemStep {
+    ItemStep {
+        source_id: entry.id.clone(),
+        local_id: entry.id.clone(),
+        name: entry.name.clone(),
+        path: Some(entry.path.clone()),
+        action,
+        save_copy: false,
+        reason: None,
+    }
+}
+
+struct Library {
+    root: PathBuf,
+    skills: Vec<(String, SkillRecord)>, // by path key
+    skills_received: Vec<ReceivedSkill>,
+    targets: Vec<SkillTargetRecord>,
+    adapters: Vec<ToolAdapter>,
+    disabled: Vec<String>,
+}
+
+impl Library {
+    fn read(store: &SkillStore) -> Result<Self> {
+        Ok(Self {
+            root: central_repo::skills_dir(),
+            skills: store
+                .get_all_skills()?
+                .into_iter()
+                .filter_map(|skill| {
+                    let path = relative_skill_path(&skill.central_path).ok()?;
+                    Some((path_key(&path), skill))
+                })
+                .collect(),
+            skills_received: read_records("skills")?,
+            targets: store.get_all_targets()?,
+            adapters: all_tool_adapters(store),
+            disabled: get_disabled_tools(store),
+        })
+    }
+
+    fn plan_skill(
+        &self,
+        entry: &SkillEntry,
+        record: Option<&ReceivedSkill>,
+        manifest: &[SkillEntry],
+        replace: &ReplaceChoice,
+    ) -> Result<ItemStep> {
+        let key = path_key(&entry.path);
+        let current = match record {
+            Some(r) if exists(&self.root.join(&r.path))? => Some(r),
+            _ => None,
+        };
+        let occupant = occupant(&self.root, &entry.path)?;
+        let own = record.map(|r| r.local_id.as_str());
+        let nested = self.skills.iter().any(|(other, skill)| {
+            Some(skill.id.as_str()) != own && (inside(other, &key) || inside(&key, other))
+        });
+        let step = |local_id: &str, action| ItemStep {
+            local_id: local_id.to_string(),
+            ..skill_step(entry, action)
+        };
+
+        if let Some(record) = record.filter(|_| !nested) {
+            match current {
+                None if occupant.is_none() => return Ok(step(&record.local_id, Action::Add)),
+                Some(_) if occupant.as_ref().map_or(true, |o| *o == record.path) => {
+                    let disk = scanned(&self.root.join(&record.path))?;
+                    let incoming = disk
+                        .as_ref()
+                        .is_some_and(|d| same_files(&d.files, &entry.files));
+                    if incoming && record.path == entry.path {
+                        return Ok(step(&record.local_id, Action::Unchanged));
+                    }
+                    let edited = !incoming && !disk.is_some_and(|d| as_received(&d, record));
+                    return Ok(ItemStep {
+                        save_copy: edited,
+                        ..step(&record.local_id, Action::Update)
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // What is in the way: the folder at the path, or else the same id.
+        let at_path = occupant.as_ref().and_then(|o| {
+            let key = path_key(o);
+            self.skills.iter().find(|(other, _)| *other == key)
+        });
+        let same_id = self.skills.iter().find(|(_, skill)| skill.id == entry.id);
+        let there = match (&occupant, record) {
+            (None, None) => same_id,
+            _ => at_path,
+        };
+        let local_id = own
+            .or(there.map(|(_, skill)| skill.id.as_str()))
+            .unwrap_or(&entry.id);
+        if occupant.is_none() && there.is_none() && !nested {
+            return Ok(step(local_id, Action::Add));
+        }
+
+        let held = self.skills_received.iter().any(|other| {
+            record.map_or(true, |r| r.source_id != other.source_id)
+                && (there.is_some_and(|(_, skill)| skill.id == other.local_id)
+                    || occupant
+                        .as_ref()
+                        .is_some_and(|o| path_key(o) == path_key(&other.path)))
+        });
+        let id_in_use = record.is_none()
+            && same_id.is_some_and(|(at, _)| match &occupant {
+                Some(_) => at_path.is_none(),
+                None => manifest
+                    .iter()
+                    .any(|other| other.id != entry.id && path_key(&other.path) == *at),
+            });
+        let blocked = if nested {
+            Some("its path is inside, or around, another skill here")
+        } else if held {
+            Some("another synced skill is there")
+        } else if id_in_use {
+            Some("another skill here has its id")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            return Ok(ItemStep {
+                reason: Some(reason.to_string()),
+                ..step(local_id, Action::Conflict)
+            });
+        }
+        if let Some(occupant) = &occupant {
+            if scanned(&self.root.join(occupant))?
+                .is_some_and(|disk| same_files(&disk.files, &entry.files))
+            {
+                return Ok(step(local_id, Action::Adopt));
+            }
+        }
+        Ok(if replace.chose(&[&entry.name, &entry.path]) {
+            ItemStep {
+                save_copy: true,
+                ..step(local_id, Action::Replace)
+            }
+        } else {
+            ItemStep {
+                reason: Some("a different skill is already there".to_string()),
+                ..step(local_id, Action::Conflict)
+            }
+        })
+    }
+
+    fn plan_delete(&self, record: &ReceivedSkill) -> Result<ItemStep> {
+        let folder = self.root.join(&record.path);
+        let save_copy = exists(&folder)?
+            && !scanned(&folder)?
+                .is_some_and(|disk| as_received(&disk, record) && disk.kept.is_empty());
+        let name = self
+            .skills
+            .iter()
+            .find(|(_, skill)| skill.id == record.local_id)
+            .map_or(&record.path, |(_, skill)| &skill.name);
+        Ok(ItemStep {
+            source_id: record.source_id.clone(),
+            local_id: record.local_id.clone(),
+            name: name.clone(),
+            path: Some(record.path.clone()),
+            action: Action::Delete,
+            save_copy,
+            reason: None,
+        })
+    }
+
+    fn plan_presets(
+        &self,
+        store: &SkillStore,
+        manifest: &[PresetEntry],
+        members: &HashMap<&str, &str>,
+        replace: &ReplaceChoice,
+    ) -> Result<Vec<ItemStep>> {
+        let records: Vec<ReceivedPreset> = read_records("presets")?;
+        let local = store
+            .get_all_scenarios()?
+            .into_iter()
+            .map(|preset| Ok((store.get_skill_ids_for_scenario(&preset.id)?, preset)))
+            .collect::<Result<Vec<_>>>()?;
+        let by_id = |id: &str| local.iter().find(|(_, p)| p.id == id);
+        let own = own_records(
+            &records,
+            manifest.iter().map(|p| (p.id.as_str(), p.name.clone())),
+            |r| (r.preset.id.as_str(), r.preset.name.clone()),
+        );
+
+        let mut steps = Vec::new();
+        for entry in manifest {
+            let record = own.get(entry.id.as_str()).copied();
+            let current = record.and_then(|r| by_id(&r.local_id));
+            let named = local.iter().find(|(_, p)| p.name == entry.name);
+            let incoming = PresetEntry {
+                skills: entry
+                    .skills
+                    .iter()
+                    .filter_map(|id| members.get(id.as_str()).map(|id| id.to_string()))
+                    .collect(),
+                ..entry.clone()
+            };
+            let step = |local_id: &str, action| ItemStep {
+                source_id: entry.id.clone(),
+                local_id: local_id.to_string(),
+                name: entry.name.clone(),
+                path: None,
+                action,
+                save_copy: false,
+                reason: None,
+            };
+
+            if let Some(record) = record {
+                match current {
+                    None if named.is_none() => {
+                        steps.push(step(&record.local_id, Action::Add));
+                        continue;
+                    }
+                    Some((skills, preset)) if named.map_or(true, |(_, n)| n.id == preset.id) => {
+                        steps.push(if same_preset(preset, skills, &incoming) {
+                            step(&record.local_id, Action::Unchanged)
+                        } else {
+                            ItemStep {
+                                save_copy: !same_preset(preset, skills, &record.preset),
+                                ..step(&record.local_id, Action::Update)
+                            }
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let same_id = match record {
+                Some(_) => None,
+                None => by_id(&entry.id),
+            };
+            let there = same_id.or(named);
+            let local_id = record
+                .map(|r| r.local_id.as_str())
+                .or(there.map(|(_, p)| p.id.as_str()))
+                .unwrap_or(&entry.id);
+            let Some((skills, preset)) = there else {
+                steps.push(step(local_id, Action::Add));
+                continue;
+            };
+            let held = records.iter().any(|other| {
+                record.map_or(true, |r| r.preset.id != other.preset.id)
+                    && preset.id == other.local_id
+            });
+            let split = same_id.is_some_and(|(_, p)| {
+                named.is_some_and(|(_, n)| n.id != p.id)
+                    || manifest
+                        .iter()
+                        .any(|other| other.id != entry.id && other.name == p.name)
+            });
+            steps.push(if held || split {
+                ItemStep {
+                    reason: Some("another preset here is in the way".to_string()),
+                    ..step(local_id, Action::Conflict)
+                }
+            } else if preset.name == entry.name
+                && (skills.is_empty() || same_preset(preset, skills, &incoming))
+            {
+                step(local_id, Action::Adopt)
+            } else if replace.chose(&[&entry.name]) {
+                ItemStep {
+                    save_copy: true,
+                    ..step(local_id, Action::Replace)
+                }
+            } else {
+                ItemStep {
+                    reason: Some("a different preset is already there".to_string()),
+                    ..step(local_id, Action::Conflict)
+                }
+            });
+        }
+
+        let ids: HashSet<&str> = manifest.iter().map(|p| p.id.as_str()).collect();
+        let taken: HashSet<&str> = own.values().map(|r| r.preset.id.as_str()).collect();
+        for record in &records {
+            let id = record.preset.id.as_str();
+            if ids.contains(id) || taken.contains(id) {
+                continue;
+            }
+            let current = by_id(&record.local_id);
+            steps.push(ItemStep {
+                source_id: id.to_string(),
+                local_id: record.local_id.clone(),
+                name: record.preset.name.clone(),
+                path: None,
+                action: Action::Delete,
+                save_copy: current
+                    .is_some_and(|(skills, p)| !same_preset(p, skills, &record.preset)),
+                reason: None,
+            });
+        }
+        Ok(steps)
+    }
+
+    /// The agent changes for a skill that will be synced.
+    fn plan_agents(
+        &self,
+        entry: &SkillEntry,
+        local_id: &str,
+        record: Option<&ReceivedSkill>,
+        steps: &mut Vec<AgentStep>,
+    ) -> Result<()> {
+        let new = self.root.join(&entry.path);
+        let current = match record {
+            Some(r) if exists(&self.root.join(&r.path))? => self.root.join(&r.path),
+            _ => new.clone(),
+        };
+        // A moved skill leaves its old agent folders for ones with its new name.
+        let renamed = record.is_some_and(|r| r.path != entry.path);
+        let recorded: &[SkillTargetRecord] = if renamed { &[] } else { &self.targets };
+        let dir_name = sync_engine::target_dir_name(&new, &entry.name);
+        let step = |agent: &str, path, action, save_copy| AgentStep {
+            source_id: entry.id.clone(),
+            skill: entry.name.clone(),
+            agent: agent.to_string(),
+            path,
+            action,
+            save_copy,
+        };
+
+        let mut targets = HashMap::new();
+        for agent in &entry.agents {
+            let adapter = self
+                .adapters
+                .iter()
+                .find(|a| a.key == *agent && a.is_installed() && !self.disabled.contains(&a.key));
+            let Some(adapter) = adapter else {
+                steps.push(step(agent, None, AgentAction::Unavailable, false));
+                continue;
+            };
+            let target = deployment_target(adapter, &dir_name, local_id, recorded);
+            targets.insert(agent.as_str(), target.clone());
+
+            let state = sync_engine::classify_target(&target, Some(&new))?;
+            let named = self.rows_at(&target).next().is_some();
+            // Unrecorded ignored files are not ours to delete, so they block too.
+            let disk = match state {
+                TargetState::RealDir => scanned(&target)?,
+                _ => None,
+            };
+            let matches = |files: &FileMap| {
+                disk.as_ref()
+                    .is_some_and(|d| same_files(&d.files, files) && d.links.is_empty())
+            };
+            let ours = named
+                || matches!(state, TargetState::Absent | TargetState::LinkToSource)
+                || (disk.as_ref().is_some_and(|d| d.kept.is_empty())
+                    && (matches(&entry.files) || record.is_some_and(|r| matches(&r.files))));
+            if !ours {
+                steps.push(step(agent, Some(target), AgentAction::Blocked, false));
+                continue;
+            }
+            let deployed = self.rows_at(&target).any(|row| {
+                row.skill_id == local_id
+                    && row.tool == *agent
+                    && row.status == "ok"
+                    && match state {
+                        TargetState::LinkToSource => true,
+                        TargetState::RealDir => row.mode == "copy" && matches(&entry.files),
+                        _ => false,
+                    }
+            });
+            if !deployed {
+                let save_copy = self.save_copy(&target, &current, record)?;
+                steps.push(step(agent, Some(target), AgentAction::Deploy, save_copy));
+            }
+        }
+
+        for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
+            let path = PathBuf::from(&row.target_path);
+            let moved = renamed && targets.get(row.tool.as_str()).is_some_and(|t| *t != path);
+            if moved || !entry.agents.contains(&row.tool) {
+                let save_copy = self.save_copy(&path, &current, record)?;
+                steps.push(step(&row.tool, Some(path), AgentAction::Remove, save_copy));
+            }
+        }
+        Ok(())
+    }
+
+    /// The agent folders a deleted skill leaves.
+    fn plan_removals(
+        &self,
+        record: &ReceivedSkill,
+        name: &str,
+        steps: &mut Vec<AgentStep>,
+    ) -> Result<()> {
+        let library = self.root.join(&record.path);
+        for row in self
+            .targets
+            .iter()
+            .filter(|row| row.skill_id == record.local_id)
+        {
+            let path = PathBuf::from(&row.target_path);
+            steps.push(AgentStep {
+                source_id: record.source_id.clone(),
+                skill: name.to_string(),
+                agent: row.tool.clone(),
+                save_copy: self.save_copy(&path, &library, Some(record))?,
+                path: Some(path),
+                action: AgentAction::Remove,
+            });
+        }
+        Ok(())
+    }
+
+    fn rows_at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a SkillTargetRecord> {
+        self.targets
+            .iter()
+            .filter(move |row| Path::new(&row.target_path) == path)
+    }
+
+    /// Whether the agent folder at `target` must be saved before it is touched.
+    fn save_copy(
+        &self,
+        target: &Path,
+        library: &Path,
+        record: Option<&ReceivedSkill>,
+    ) -> Result<bool> {
+        if !self.rows_at(target).any(|row| row.mode == "copy")
+            || sync_engine::classify_target(target, None)? != TargetState::RealDir
+            || sync_engine::copy_is_unedited(target, library, &[])?
+        {
+            return Ok(false);
+        }
+        Ok(!scanned(target)?.is_some_and(|disk| {
+            record.is_some_and(|r| same_files(&disk.files, &r.files))
+                && disk.kept.is_empty()
+                && disk.links.is_empty()
+        }))
+    }
+}
+
+fn as_received(disk: &Scan, record: &ReceivedSkill) -> bool {
+    same_files(&disk.files, &record.files) && disk.links == record.links
+}
+
+/// Name, description, icon and ordered members, never the sort order.
+fn same_preset(local: &ScenarioRecord, skills: &[String], other: &PresetEntry) -> bool {
+    local.name == other.name
+        && local.description == other.description
+        && local.icon == other.icon
+        && skills == other.skills
+}
+
+/// Whether the path key `inner` is below `outer`.
+fn inside(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The records in `replica/<kind>/`.
+fn read_records<T: DeserializeOwned>(kind: &str) -> Result<Vec<T>> {
+    let folder = state::dir().join(kind);
+    if !exists(&folder)? {
+        return Ok(Vec::new());
+    }
+    let mut paths = fs::read_dir(&folder)
+        .and_then(|entries| {
+            entries
+                .map(|e| Ok(e?.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .with_context(|| format!("cannot read {}", folder.display()))?;
+    paths.retain(|path| path.extension().is_some_and(|e| e == "json"));
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let context = || format!("cannot read {}", path.display());
+            serde_json::from_slice(&fs::read(&path).with_context(context)?).with_context(context)
+        })
+        .collect()
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// The folder's files, or None for a file or a link that leads to no folder.
+fn scanned(dir: &Path) -> Result<Option<Scan>> {
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(Some(scan(dir, &IgnoreRules::from_dir(dir)?)?)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", dir.display())),
+    }
+}
+
+/// What is on disk at `path`, compared by `path_key` and spelled as on disk.
+/// A file where a folder of `path` would go counts.
+fn occupant(root: &Path, path: &str) -> Result<Option<String>> {
+    let mut dir = root.to_path_buf();
+    let mut found = Vec::new();
+    for part in path.split('/') {
+        let context = || format!("cannot read {}", dir.display());
+        let mut matched = None;
+        for entry in fs::read_dir(&dir).with_context(context)? {
+            let Ok(name) = entry.with_context(context)?.file_name().into_string() else {
+                continue;
+            };
+            if name == part {
+                matched = Some(name);
+                break;
+            }
+            if path_key(&name) == path_key(part) {
+                matched = Some(name);
+            }
+        }
+        let Some(name) = matched else {
+            return Ok(None);
+        };
+        dir.push(&name);
+        found.push(name);
+        if !dir.is_dir() {
+            break;
+        }
+    }
+    Ok(Some(found.join("/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::replica::test_support::{write, Pair};
+
+    fn folder(pair: &Pair, machine: &str, name: &str) -> PathBuf {
+        pair.library(machine).join(name)
+    }
+
+    /// Records that the replica received its skill `name` as it is now, from
+    /// the source's skill of that name, or else from one since deleted.
+    fn receive(pair: &Pair, name: &str) {
+        let id = pair.on("source", |store| id_of(store, name));
+        receive_as(pair, name, &id.unwrap_or_else(|| format!("gone-{name}")));
+    }
+
+    fn receive_as(pair: &Pair, name: &str, source_id: &str) {
+        pair.on("replica", |store| {
+            let disk = scanned(&folder(pair, "replica", name)).unwrap().unwrap();
+            let record = ReceivedSkill {
+                source_id: source_id.to_string(),
+                local_id: id_of(store, name).unwrap(),
+                path: name.to_string(),
+                files: disk.files,
+                links: disk.links,
+            };
+            let path = state::dir()
+                .join("skills")
+                .join(format!("{source_id}.json"));
+            state::write_json(&path, &record).unwrap();
+        });
+    }
+
+    fn id_of(store: &SkillStore, name: &str) -> Option<String> {
+        let skills = store.get_all_skills().unwrap();
+        skills.into_iter().find(|s| s.name == name).map(|s| s.id)
+    }
+
+    fn both(pair: &Pair, name: &str, files: &[(&str, &str)]) -> (String, String) {
+        (
+            pair.skill("source", name, files),
+            pair.skill("replica", name, files),
+        )
+    }
+
+    fn open(pair: &Pair) -> Package {
+        Package::open(&pair.package()).unwrap()
+    }
+
+    fn plan_of(pair: &Pair, package: &Package, replace: &ReplaceChoice) -> Plan {
+        pair.on("replica", |store| build(store, package, replace).unwrap())
+    }
+
+    fn plan(pair: &Pair) -> Plan {
+        plan_of(pair, &open(pair), &ReplaceChoice::default())
+    }
+
+    fn outcomes<'a>(steps: &'a [ItemStep], name: &str) -> Vec<(&'a Action, bool)> {
+        steps
+            .iter()
+            .filter(|s| s.name == name)
+            .map(|s| (&s.action, s.save_copy))
+            .collect()
+    }
+
+    fn all_replaced() -> ReplaceChoice {
+        ReplaceChoice {
+            all: true,
+            names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn each_row_of_the_sync_table() {
+        use Action::*;
+        const V1: &[(&str, &str)] = &[("SKILL.md", "v1"), (".gitignore", ".env\n")];
+        type Setup = fn(&Pair);
+        fn synced(pair: &Pair) {
+            both(pair, "s", V1);
+            receive(pair, "s");
+        }
+        fn change(pair: &Pair, machine: &str) {
+            write(&folder(pair, machine, "s"), "SKILL.md", machine);
+        }
+        fn deleted(pair: &Pair) {
+            pair.skill("replica", "s", V1);
+            receive(pair, "s");
+        }
+        fn differing(pair: &Pair) {
+            pair.skill("source", "s", V1);
+            pair.skill("replica", "s", &[("SKILL.md", "mine")]);
+        }
+        let rows: [(&str, Setup, bool, Action, bool); 11] = [
+            (
+                "missing",
+                |p| drop(p.skill("source", "s", V1)),
+                false,
+                Add,
+                false,
+            ),
+            (
+                "source changed",
+                |p| {
+                    synced(p);
+                    change(p, "source");
+                },
+                false,
+                Update,
+                false,
+            ),
+            (
+                "both changed",
+                |p| {
+                    synced(p);
+                    change(p, "source");
+                    change(p, "replica");
+                },
+                false,
+                Update,
+                true,
+            ),
+            (
+                "edited",
+                |p| {
+                    synced(p);
+                    change(p, "replica");
+                },
+                false,
+                Update,
+                true,
+            ),
+            ("identical", |p| drop(both(p, "s", V1)), false, Adopt, false),
+            ("different", differing, false, Conflict, false),
+            ("chosen", differing, true, Replace, true),
+            ("deleted", deleted, false, Delete, false),
+            (
+                "deleted, edited",
+                |p| {
+                    deleted(p);
+                    change(p, "replica");
+                },
+                false,
+                Delete,
+                true,
+            ),
+            (
+                "deleted, with .env",
+                |p| {
+                    deleted(p);
+                    write(&folder(p, "replica", "s"), ".env", "secret");
+                },
+                false,
+                Delete,
+                true,
+            ),
+            (
+                "folder removed here",
+                |p| {
+                    synced(p);
+                    fs::remove_dir_all(folder(p, "replica", "s")).unwrap();
+                },
+                false,
+                Add,
+                false,
+            ),
+        ];
+        for (case, setup, all, action, save_copy) in rows {
+            let pair = Pair::new();
+            pair.skill("source", "other", &[("SKILL.md", "o")]);
+            setup(&pair);
+            let replace = ReplaceChoice {
+                all,
+                names: Vec::new(),
+            };
+            let plan = plan_of(&pair, &open(&pair), &replace);
+            assert_eq!(
+                outcomes(&plan.skills, "s"),
+                [(&action, save_copy)],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_never_sent_skill_is_not_in_the_plan() {
+        let pair = Pair::new();
+        pair.skill("source", "s", &[("SKILL.md", "s")]);
+        pair.skill("replica", "mine", &[("SKILL.md", "m")]);
+        assert!(outcomes(&plan(&pair).skills, "mine").is_empty());
+    }
+
+    #[test]
+    fn a_local_env_file_is_not_an_edit() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s"), (".gitignore", ".env\n")]);
+        receive(&pair, "s");
+        write(&folder(&pair, "replica", "s"), ".env", "secret");
+        assert_eq!(
+            outcomes(&plan(&pair).skills, "s"),
+            [(&Action::Unchanged, false)]
+        );
+    }
+
+    #[test]
+    fn a_disk_that_already_matches_is_unchanged() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "old")]);
+        receive(&pair, "s");
+        for machine in ["source", "replica"] {
+            write(&folder(&pair, machine, "s"), "SKILL.md", "new");
+        }
+        assert_eq!(
+            outcomes(&plan(&pair).skills, "s"),
+            [(&Action::Unchanged, false)]
+        );
+    }
+
+    #[test]
+    fn a_renamed_skill_is_an_update_at_its_new_path() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Update, false)]);
+        assert_eq!(plan.skills[0].path.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn a_renamed_skill_does_not_take_an_occupied_path() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.skill("replica", "t", &[("SKILL.md", "mine")]);
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Conflict, false)]);
+    }
+
+    #[test]
+    fn a_skill_does_not_move_onto_another_synced_skill() {
+        let pair = Pair::new();
+        for name in ["s", "t"] {
+            both(&pair, name, &[("SKILL.md", name)]);
+            receive(&pair, name);
+        }
+        let mut package = open(&pair);
+        for skill in &mut package.manifest.skills {
+            skill.path = if skill.name == "s" { "t" } else { "u" }.into();
+        }
+        let plan = plan_of(&pair, &package, &all_replaced());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Conflict, false)]);
+        assert_eq!(outcomes(&plan.skills, "t"), [(&Action::Update, false)]);
+    }
+
+    #[test]
+    fn a_missing_skill_with_something_at_its_new_path_is_not_added_over_it() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        fs::remove_dir_all(folder(&pair, "replica", "s")).unwrap();
+        write(&folder(&pair, "replica", "t"), "SKILL.md", "mine");
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Conflict, false)]);
+    }
+
+    #[test]
+    fn an_unsupported_skill_is_skipped_and_never_deleted() {
+        let pair = Pair::new();
+        let (_, local) = both(&pair, "s", &[("SKILL.md", "s"), ("a:b.md", "x")]);
+        receive_as(&pair, "s", "old");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "s", "alpha");
+        });
+        let package = open(&pair);
+        // Once under its received id, once reinstalled under a new one.
+        for id in ["old", package.manifest.skills[0].id.as_str()] {
+            receive_as(&pair, "s", id);
+            let plan = pair.on("replica", |store| {
+                build_for(store, &package, &all_replaced(), true, true).unwrap()
+            });
+            assert_eq!(
+                outcomes(&plan.skills, "s"),
+                [(&Action::Unsupported, false)],
+                "{id}"
+            );
+            assert_eq!(plan.skills[0].local_id, local);
+            assert!(plan.agents.is_empty());
+            fs::remove_file(pair.on("replica", |_| {
+                state::dir().join("skills").join(format!("{id}.json"))
+            }))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reinstalled_skill_takes_over_the_record_of_the_deleted_one() {
+        for (edit, action, save_copy) in [
+            (false, Action::Unchanged, false),
+            (true, Action::Update, true),
+        ] {
+            let pair = Pair::new();
+            let (_, local) = both(&pair, "s", &[("SKILL.md", "s")]);
+            receive_as(&pair, "s", "old");
+            if edit {
+                write(&folder(&pair, "replica", "s"), "SKILL.md", "mine");
+            }
+            let plan = plan(&pair);
+            assert_eq!(outcomes(&plan.skills, "s"), [(&action, save_copy)]);
+            assert_eq!(plan.skills.len(), 1);
+            assert_eq!(plan.skills[0].local_id, local);
+        }
+    }
+
+    #[test]
+    fn an_unknown_replace_name_is_an_error() {
+        let pair = Pair::new();
+        pair.skill("source", "s", &[("SKILL.md", "s")]);
+        let package = open(&pair);
+        let replace = ReplaceChoice {
+            all: false,
+            names: vec!["typo".into()],
+        };
+        pair.on("replica", |store| {
+            assert!(build(store, &package, &replace).is_err());
+        });
+    }
+
+    fn preset(store: &SkillStore, id: &str, name: &str, skills: &[&str]) {
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: id.into(),
+                name: name.into(),
+                description: None,
+                icon: None,
+                sort_order: 9,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        for skill in skills {
+            store.add_skill_to_scenario(id, skill).unwrap();
+        }
+        crate::core::sync_metadata::write_all_from_db(store).unwrap();
+    }
+
+    fn receive_preset(pair: &Pair, source_id: &str, local_id: &str, name: &str, skills: &[&str]) {
+        pair.on("replica", |_| {
+            let record = ReceivedPreset {
+                local_id: local_id.into(),
+                preset: PresetEntry {
+                    id: source_id.into(),
+                    name: name.into(),
+                    description: None,
+                    icon: None,
+                    sort_order: 0,
+                    skills: skills.iter().map(|s| s.to_string()).collect(),
+                },
+            };
+            let path = state::dir()
+                .join("presets")
+                .join(format!("{source_id}.json"));
+            state::write_json(&path, &record).unwrap();
+        });
+    }
+
+    #[test]
+    fn presets_follow_the_table_and_an_empty_one_is_adopted() {
+        use Action::*;
+        let pair = Pair::new();
+        let (source, local) = both(&pair, "s", &[("SKILL.md", "s")]);
+        let names = [
+            "added", "updated", "edited", "same", "adopted", "empty", "differs", "again",
+        ];
+        pair.on("source", |store| {
+            for name in names {
+                preset(store, name, name, &[&source]);
+            }
+        });
+        pair.on("replica", |store| {
+            preset(store, "l-updated", "updated", &[]);
+            preset(store, "l-edited", "edited", &[]);
+            preset(store, "l-same", "same", &[&local]);
+            preset(store, "l-adopted", "adopted", &[&local]);
+            preset(store, "l-empty", "empty", &[]);
+            preset(store, "l-differs", "differs", &[&local]);
+            store
+                .update_scenario("l-differs", "differs", Some("mine"), None)
+                .unwrap();
+            preset(store, "l-again", "again", &[&local]);
+            preset(store, "l-gone", "gone", &[]);
+        });
+        receive_preset(&pair, "updated", "l-updated", "updated", &[]);
+        receive_preset(&pair, "edited", "l-edited", "edited", &[&local]);
+        receive_preset(&pair, "same", "l-same", "same", &[&local]);
+        receive_preset(&pair, "old-again", "l-again", "again", &[&local]);
+        receive_preset(&pair, "gone", "l-gone", "gone", &[]);
+        let plan = plan(&pair);
+        for (name, action, save_copy) in [
+            ("added", Add, false),
+            ("updated", Update, false),
+            ("edited", Update, true),
+            ("same", Unchanged, false),
+            ("adopted", Adopt, false),
+            ("empty", Adopt, false),
+            ("differs", Conflict, false),
+            ("again", Unchanged, false),
+            ("gone", Delete, false),
+        ] {
+            assert_eq!(
+                outcomes(&plan.presets, name),
+                [(&action, save_copy)],
+                "{name}"
+            );
+        }
+    }
+
+    /// Records a copy of `name` in `machine`'s `agent` folder.
+    fn deploy(store: &SkillStore, pair: &Pair, machine: &str, name: &str, agent: &str) {
+        let target = pair.agent(machine, agent).join(name);
+        let library = folder(pair, machine, name);
+        for file in scanned(&library).unwrap().unwrap().files.keys() {
+            let body = fs::read_to_string(library.join(file)).unwrap();
+            write(&target, file, &body);
+        }
+        let skill_id = id_of(store, name).unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: format!("{skill_id}-{agent}"),
+                skill_id,
+                tool: agent.into(),
+                target_path: target.to_string_lossy().into_owned(),
+                mode: "copy".into(),
+                status: "ok".into(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+    }
+
+    fn agent_outcomes(plan: &Plan) -> Vec<(&str, &str, &AgentAction, bool)> {
+        let mut found: Vec<_> = plan
+            .agents
+            .iter()
+            .map(|s| (s.skill.as_str(), s.agent.as_str(), &s.action, s.save_copy))
+            .collect();
+        found.sort_by_key(|f| (f.0, f.1));
+        found
+    }
+
+    #[test]
+    fn agents_are_deployed_removed_skipped_or_blocked() {
+        use AgentAction::*;
+        let pair = Pair::new();
+        for name in ["new", "removed", "off", "blocked", "deleted"] {
+            if name != "deleted" {
+                pair.skill("source", name, &[("SKILL.md", name)]);
+            }
+            pair.skill("replica", name, &[("SKILL.md", name)]);
+        }
+        receive(&pair, "deleted");
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "new", "alpha");
+            deploy(store, &pair, "source", "off", "beta");
+            deploy(store, &pair, "source", "blocked", "alpha");
+        });
+        pair.on("replica", |store| {
+            deploy(store, &pair, "replica", "removed", "alpha");
+            deploy(store, &pair, "replica", "deleted", "alpha");
+            store.set_setting("disabled_tools", r#"["beta"]"#).unwrap();
+        });
+        write(
+            &pair.agent("replica", "alpha").join("blocked"),
+            "SKILL.md",
+            "x",
+        );
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [
+                ("blocked", "alpha", &Blocked, false),
+                ("deleted", "alpha", &Remove, false),
+                ("new", "alpha", &Deploy, false),
+                ("off", "beta", &Unavailable, false),
+                ("removed", "alpha", &Remove, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edited_agent_copy_is_saved() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s"), (".gitignore", ".env\n")]);
+        receive(&pair, "s");
+        for machine in ["source", "replica"] {
+            pair.on(machine, |store| deploy(store, &pair, machine, "s", "alpha"));
+        }
+        assert!(plan(&pair).agents.is_empty());
+        write(
+            &pair.agent("replica", "alpha").join("s"),
+            ".gitignore",
+            ".env\nlogs/\n",
+        );
+        assert_eq!(
+            agent_outcomes(&plan(&pair)),
+            [("s", "alpha", &AgentAction::Deploy, true)]
+        );
+    }
+
+    #[test]
+    fn planning_changes_nothing() {
+        fn tree(root: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+            for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
+                let entry = entry.unwrap();
+                let body = entry
+                    .file_type()
+                    .is_file()
+                    .then(|| fs::read(entry.path()).unwrap());
+                out.push((entry.path().to_path_buf(), body));
+            }
+        }
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        pair.skill("replica", "gone", &[("SKILL.md", "g")]);
+        receive(&pair, "gone");
+        pair.skill("source", "new", &[("SKILL.md", "n")]);
+        pair.on("source", |store| {
+            deploy(store, &pair, "source", "new", "alpha")
+        });
+        pair.on("replica", |store| preset(store, "p", "p", &[]));
+        let package = open(&pair);
+        pair.on("replica", |store| {
+            let snapshot = || {
+                let mut files = Vec::new();
+                for root in [
+                    central_repo::skills_dir(),
+                    state::dir(),
+                    pair.agent("replica", "alpha"),
+                    pair.agent("replica", "beta"),
+                ] {
+                    if root.exists() {
+                        tree(&root, &mut files);
+                    }
+                }
+                let rows = format!(
+                    "{:?}{:?}{:?}",
+                    store.get_all_skills().unwrap(),
+                    store.get_all_targets().unwrap(),
+                    store.get_all_scenarios().unwrap()
+                );
+                (files, rows)
+            };
+            let before = snapshot();
+            build(store, &package, &all_replaced()).unwrap();
+            assert!(before == snapshot());
+        });
+    }
+}

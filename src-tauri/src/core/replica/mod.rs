@@ -2,6 +2,7 @@
 
 pub mod files;
 pub mod package;
+pub mod plan;
 pub mod state;
 
 #[cfg(test)]
