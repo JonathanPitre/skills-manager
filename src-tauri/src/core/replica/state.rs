@@ -81,6 +81,7 @@ pub struct ReplicaStatus {
     pub skills: usize,
     pub edited: Vec<String>,
     pub saved_copies: Option<PathBuf>,
+    pub git_paused: bool,
 }
 
 /// Reads only.
@@ -101,6 +102,7 @@ pub fn status(store: &SkillStore) -> Result<ReplicaStatus> {
     let saved = apply::saved_root();
     Ok(ReplicaStatus {
         protocol: PROTOCOL,
+        git_paused: state.is_some(),
         last_applied_at: state.as_ref().map(|state| state.last_applied_at),
         source: state.map(|state| state.source),
         skills: records.len(),
