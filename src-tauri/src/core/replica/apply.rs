@@ -125,8 +125,32 @@ fn apply_locked(
 ) -> Result<ApplyReport> {
     let saved = new_saved_dir()?;
     let interrupted = exists(&work_dir())?;
-    let mut failed = Vec::new();
-    failed.extend(finish_stopped(store, &saved)?);
+    let lost = finish_stopped(store, &saved)?;
+    let mut report = apply_plan(store, package, replace, saved, interrupted)
+        .map_err(|err| with_failures(err, lost.as_slice()))?;
+    report.failed.splice(0..0, lost);
+    Ok(report)
+}
+
+/// `err`, and what failed before it, which no report will say any more.
+pub(super) fn with_failures(err: anyhow::Error, failed: &[Failure]) -> anyhow::Error {
+    if failed.is_empty() {
+        return err;
+    }
+    let failed: Vec<_> = failed
+        .iter()
+        .map(|f| format!("{}: {}", f.name, f.message))
+        .collect();
+    anyhow!("{err:#}; {}", failed.join("; "))
+}
+
+fn apply_plan(
+    store: &SkillStore,
+    package: &Package,
+    replace: &ReplaceChoice,
+    saved: PathBuf,
+    interrupted: bool,
+) -> Result<ApplyReport> {
     let plan = plan::build(store, package, replace)?;
 
     // Written first, so that even an interrupted first apply pauses Git.
@@ -158,7 +182,7 @@ fn apply_locked(
         saved,
         undeployed: RefCell::default(),
     };
-    failed.extend(run.all(&plan).with_context(partway)?);
+    let failed = run.all(&plan).with_context(partway)?;
 
     let changed = |step: &ItemStep| step.action == Action::Delete || step.action.syncs();
     let agents_changed =
@@ -249,6 +273,15 @@ impl Run<'_> {
                 }
                 Err(err) => {
                     let mut message = format!("{err:#}");
+                    // What `recover` told the metadata, the rows must say too:
+                    // they are written back to it. A reindex that fails can
+                    // leave them without their paths, so nothing may follow it.
+                    if let Err(err) = sync_metadata::reindex_from_metadata_unlocked(self.store) {
+                        note(&step.name, anyhow!(message));
+                        failed.extend(lost);
+                        let err = err.context("cannot read the library's metadata back");
+                        return Err(with_failures(err, &failed));
+                    }
                     for lost in self.redeploy() {
                         message = format!("{message}; {lost}");
                     }
@@ -671,6 +704,7 @@ impl Run<'_> {
 
     /// The row, then the tags, then the metadata. Writes only what differs.
     fn write_skill_rows(&self, entry: &SkillEntry, step: &ItemStep) -> Result<()> {
+        fault("skill rows")?;
         let id = &step.local_id;
         let folder = self.root.join(&entry.path);
         // Two metadata files with one path stop the next launch, so the skill
@@ -1553,7 +1587,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// What fails as if the agent folder were on another disk, or stuck there.
+    /// What fails: the rows of a skill, or an agent folder as if it were on
+    /// another disk, or stuck there.
     static FAULTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -4076,6 +4111,99 @@ mod tests {
             assert!(err.contains("cannot remove"), "{err}");
             assert!(err.contains("cannot put back"), "{err}");
         });
+    }
+
+    #[test]
+    fn a_plan_that_fails_still_names_the_agent_copy_it_cannot_put_back() {
+        let pair = Pair::new();
+        given(&pair, "copy", &["alpha"]);
+        edit(&pair, "source", "s", "SKILL.md", "v2");
+        let package = pair.package();
+        stop_at(&pair, &package, "agent folder set aside");
+        let _faulty = faults(&pair, &["other disk", "put back"]);
+        let typo = ReplaceChoice {
+            all: false,
+            names: vec!["typo".into()],
+        };
+        let err = pair.on("replica", |store| {
+            apply(store, &package, &typo, false).err().unwrap()
+        });
+        let err = format!("{err:#}");
+        assert!(err.contains("typo"), "{err}");
+        assert!(
+            err.contains("s: ") && err.contains("cannot put back"),
+            "{err}"
+        );
+    }
+
+    /// A received skill "s" in the user's own preset, renamed to "t" there.
+    fn renamed_in_own_preset(pair: &Pair, mode: &str) -> String {
+        let id = given(pair, mode, &["alpha"]);
+        preset(pair, "replica", "own", "own", &[&id]);
+        move_skill(pair, "source", &id, "t");
+        give(pair, "source", &id, "alpha");
+        id
+    }
+
+    #[test]
+    fn a_rename_that_fails_before_its_row_keeps_the_presets() {
+        for mode in MODES {
+            let pair = Pair::new();
+            let id = renamed_in_own_preset(&pair, mode);
+            let package = pair.package();
+            let faulty = faults(&pair, &["skill rows"]);
+            let report = run(&pair, &package, &all(), false);
+            drop(faulty);
+            let messages = messages(&report);
+            assert_eq!(messages.len(), 1, "{mode}: {messages:?}");
+            // Each of these is a launch.
+            let own = [("own".into(), "own".into(), vec![id.clone()])];
+            assert_eq!(presets(&pair), own, "{mode}");
+            assert_eq!(rows(&pair), [("t".to_string(), id.clone())], "{mode}");
+            assert_eq!(targets(&pair), [target(&id, "alpha", mode)], "{mode}");
+
+            sync(&pair);
+            assert_eq!(presets(&pair), own, "{mode}");
+            assert_eq!(row_paths(&pair), ["t"], "{mode}");
+            assert_eq!(names(&pair, "alpha"), ["t"], "{mode}");
+            assert_eq!(targets(&pair), [target(&id, "alpha", mode)], "{mode}");
+            assert_eq!(actions(&sync(&pair))[0], Action::Unchanged, "{mode}");
+        }
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_read_back_stops_the_apply_and_names_the_skill() {
+        let pair = Pair::new();
+        let id = renamed_in_own_preset(&pair, "copy");
+        let package = pair.package();
+        let metadata = pair.on("replica", |_| sync_metadata::metadata_dir());
+        let broken = metadata.join("skills/broken.json");
+        let faulty = faults(&pair, &["skill rows"]);
+        let at_rename = broken.clone();
+        let hooked = hook(move |at| {
+            if at == "second rename" {
+                fs::write(&at_rename, "{").unwrap();
+            }
+        });
+        let err = pair.on("replica", |store| {
+            apply(store, &package, &all(), false).err().unwrap()
+        });
+        drop((faulty, hooked));
+        let err = format!("{err:#}");
+        assert!(err.contains("stopped partway"), "{err}");
+        assert!(err.contains("metadata back"), "{err}");
+        let name = pair.on("source", |store| {
+            store.get_all_skills().unwrap()[0].name.clone()
+        });
+        assert!(err.contains(&format!("; {name}: ")), "{err}");
+
+        fs::remove_file(&broken).unwrap();
+        let own = [("own".into(), "own".into(), vec![id])];
+        assert_eq!(presets(&pair), own);
+        sync(&pair);
+        assert_eq!(presets(&pair), own);
+        assert_eq!(row_paths(&pair), ["t"]);
+        assert_eq!(names(&pair, "alpha"), ["t"]);
     }
 
     #[test]

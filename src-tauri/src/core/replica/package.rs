@@ -328,17 +328,6 @@ impl Package {
     pub fn file(&self, sha256: &str) -> PathBuf {
         self.files.path().join(sha256)
     }
-
-    /// The skill's rules, from its packed `.gitignore` files.
-    pub fn rules(&self, skill: &SkillEntry) -> Result<IgnoreRules> {
-        let files = skill
-            .files
-            .iter()
-            .filter(|(path, _)| path.ends_with(".gitignore"))
-            .map(|(path, file)| Ok((path.clone(), fs::read(self.file(&file.sha256))?)))
-            .collect::<Result<_>>()?;
-        IgnoreRules::from_contents(&files)
-    }
 }
 
 /// The manifest, once its protocol is one this version reads.
@@ -877,11 +866,6 @@ mod tests {
                 assert_eq!(hex::encode(Sha256::digest(&body)), file.sha256);
             }
         }
-        let one = package.manifest.skills.iter().find(|s| s.path == "one");
-        let rules = package.rules(one.unwrap()).unwrap();
-        assert!(rules.is_ignored("x.tmp", false));
-        assert!(rules.is_ignored("sub/local", false));
-        assert!(!rules.is_ignored("local", false));
         let unpacked = package.file("");
         drop(package);
         assert!(!unpacked.exists());

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::apply::{self, Failure};
@@ -130,10 +130,7 @@ pub fn leave(store: &SkillStore) -> Result<Option<Failure>> {
             "this library is not a replica"
         );
         let lost = apply::finish_stopped(store, &apply::new_saved_dir()?)?;
-        forget().map_err(|err| match &lost {
-            Some(lost) => anyhow!("{err:#}; {}: {}", lost.name, lost.message),
-            None => err,
-        })?;
+        forget().map_err(|err| apply::with_failures(err, lost.as_slice()))?;
         Ok(lost)
     })
 }
