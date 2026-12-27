@@ -76,9 +76,15 @@ pub struct ItemStep {
     pub reason: Option<String>,
 }
 
+/// The status of a deployment that could not be taken away yet.
+pub(super) const LEAVING: &str = "leaving";
+
 #[derive(Serialize)]
 pub struct AgentStep {
+    /// The skill step it belongs to.
     pub source_id: String,
+    /// The skill it concerns: that one, or the local skill that gives way to it.
+    pub local_id: String,
     pub skill: String,
     pub agent: String,
     pub path: Option<PathBuf>,
@@ -167,6 +173,15 @@ fn build_for(
         if step.action.syncs() {
             let record = received.get(entry.id.as_str()).copied();
             library.plan_agents(entry, &step.local_id, record, &mut agents)?;
+            // A local skill that gives way loses its deployments.
+            let key = path_key(&entry.path);
+            for (at, skill) in &library.skills {
+                if *at == key && skill.id != step.local_id {
+                    let folder = Path::new(&skill.central_path);
+                    let removal = (&*entry.id, &*skill.id, &*skill.name);
+                    library.plan_removals(removal, folder, None, &mut agents)?;
+                }
+            }
         }
     }
 
@@ -182,23 +197,13 @@ fn build_for(
     for record in leaving {
         let step = library.plan_delete(record, &skills, &deleted)?;
         if step.action == Action::Delete {
-            library.plan_removals(record, &step.name, &mut agents)?;
+            let removal = (&*record.source_id, &*record.local_id, &*step.name);
+            let folder = library.root.join(&record.path);
+            library.plan_removals(removal, &folder, Some(record), &mut agents)?;
         }
         deleted.push(step);
     }
-    // Skills whose place a synced one takes: their agent folders go with it.
-    let replaced: HashSet<&str> = manifest
-        .skills
-        .iter()
-        .zip(&skills)
-        .filter(|(_, step)| step.action.syncs())
-        .filter_map(|(entry, step)| {
-            let key = path_key(&entry.path);
-            let (_, skill) = library.skills.iter().find(|(at, _)| *at == key)?;
-            Some(skill.id.as_str()).filter(|id| *id != step.local_id)
-        })
-        .collect();
-    library.block_recorded_folders(&members, &replaced, &mut agents);
+    library.block_recorded_folders(&mut agents);
     let members = members
         .into_iter()
         .map(|(id, local_id)| (id.to_string(), local_id.to_string()))
@@ -611,15 +616,25 @@ impl Library {
         let renamed = record.is_some_and(|r| r.path != entry.path)
             || home.as_ref().is_some_and(|home| *home != entry.path);
         let current = home.map_or(new.clone(), |home| self.root.join(home));
-        let recorded: &[SkillTargetRecord] = if renamed { &[] } else { &self.targets };
+        // Nor does it stay in one that an earlier apply could not take away.
+        let mut recorded = self.targets.clone();
+        recorded.retain(|row| !renamed && row.status != LEAVING);
         let dir_name = sync_engine::target_dir_name(&new, &entry.name);
         let step = |agent: &str, path, action, save_copy| AgentStep {
             source_id: entry.id.clone(),
+            local_id: local_id.to_string(),
             skill: entry.name.clone(),
             agent: agent.to_string(),
             path,
             action,
             save_copy,
+        };
+
+        // A copy has a file where the library has a link of the user's.
+        let copied = |target: &Path| {
+            let library = scanned(&new).ok().flatten();
+            library.is_some_and(|disk| same_files(&disk.files, &entry.files))
+                && sync_engine::copy_is_unedited(target, &new, &[]).unwrap_or(false)
         };
 
         let mut targets = HashMap::new();
@@ -632,7 +647,7 @@ impl Library {
                 steps.push(step(agent, None, AgentAction::Unavailable, false));
                 continue;
             };
-            let target = deployment_target(adapter, &dir_name, local_id, recorded);
+            let target = deployment_target(adapter, &dir_name, local_id, &recorded);
             targets.insert(agent.as_str(), target.clone());
 
             let state = sync_engine::classify_target(&target, Some(&new))?;
@@ -665,7 +680,9 @@ impl Library {
                     && row.status == "ok"
                     && match state {
                         TargetState::LinkToSource => true,
-                        TargetState::RealDir => row.mode == "copy" && matches(&entry.files),
+                        TargetState::RealDir => {
+                            row.mode == "copy" && (matches(&entry.files) || copied(&target))
+                        }
                         _ => false,
                     }
             });
@@ -687,68 +704,59 @@ impl Library {
     }
 
     /// Blocks a deploy into a folder that another skill's row records, unless
-    /// this plan replaces that skill or takes it out for every agent there.
-    fn block_recorded_folders(
-        &self,
-        members: &HashMap<&str, &str>,
-        replaced: &HashSet<&str>,
-        steps: &mut [AgentStep],
-    ) {
-        let local_id = |source_id: &str| {
-            members.get(source_id).copied().or_else(|| {
-                let record = self
-                    .skills_received
-                    .iter()
-                    .find(|r| r.source_id == source_id);
-                record.map(|r| r.local_id.as_str())
-            })
-        };
-        let leaving: HashSet<(&str, String, PathBuf)> = steps
+    /// this plan takes that skill out for every agent there.
+    fn block_recorded_folders(&self, steps: &mut [AgentStep]) {
+        let leaving: HashSet<(String, String, PathBuf)> = steps
             .iter()
             .filter(|step| step.action == AgentAction::Remove)
             .filter_map(|step| {
-                let id = local_id(&step.source_id)?;
-                Some((id, step.agent.clone(), step.path.clone()?))
+                Some((
+                    step.local_id.clone(),
+                    step.agent.clone(),
+                    step.path.clone()?,
+                ))
             })
             .collect();
         for step in steps {
             let Some(path) = &step.path else { continue };
-            if step.action == AgentAction::Deploy
-                && self.rows_at(path).any(|row| {
-                    Some(row.skill_id.as_str()) != local_id(&step.source_id)
-                        && !replaced.contains(row.skill_id.as_str())
-                        && !leaving.contains(&(
-                            row.skill_id.as_str(),
-                            row.tool.clone(),
-                            path.clone(),
-                        ))
-                })
-            {
+            if step.action != AgentAction::Deploy {
+                continue;
+            }
+            let mut others = self
+                .rows_at(path)
+                .filter(|row| row.skill_id != step.local_id)
+                .peekable();
+            if others.peek().is_none() {
+                continue;
+            }
+            // The other skill's own step says whether its copy is saved.
+            step.save_copy = false;
+            let leaves = |row: &SkillTargetRecord| {
+                leaving.contains(&(row.skill_id.clone(), row.tool.clone(), path.clone()))
+            };
+            if !others.all(leaves) {
                 step.action = AgentAction::Blocked;
-                step.save_copy = false;
             }
         }
     }
 
-    /// The agent folders a deleted skill leaves.
+    /// The agent folders lost by a skill that is deleted or gives way, given as
+    /// the source id of the step it belongs to, its local id and its name.
     fn plan_removals(
         &self,
-        record: &ReceivedSkill,
-        name: &str,
+        (source_id, local_id, name): (&str, &str, &str),
+        library: &Path,
+        record: Option<&ReceivedSkill>,
         steps: &mut Vec<AgentStep>,
     ) -> Result<()> {
-        let library = self.root.join(&record.path);
-        for row in self
-            .targets
-            .iter()
-            .filter(|row| row.skill_id == record.local_id)
-        {
+        for row in self.targets.iter().filter(|row| row.skill_id == local_id) {
             let path = PathBuf::from(&row.target_path);
             steps.push(AgentStep {
-                source_id: record.source_id.clone(),
+                source_id: source_id.to_string(),
+                local_id: local_id.to_string(),
                 skill: name.to_string(),
                 agent: row.tool.clone(),
-                save_copy: self.save_copy(&path, &library, Some(record))?,
+                save_copy: self.save_copy(&path, library, record)?,
                 path: Some(path),
                 action: AgentAction::Remove,
             });
@@ -1873,7 +1881,10 @@ mod tests {
         assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Replace, true)]);
         assert_eq!(
             agent_outcomes(&plan),
-            [("s", "alpha", &AgentAction::Deploy, true)]
+            [
+                ("s", "alpha", &AgentAction::Deploy, false),
+                ("t", "alpha", &AgentAction::Remove, false),
+            ]
         );
     }
 
