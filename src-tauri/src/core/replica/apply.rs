@@ -1030,7 +1030,8 @@ impl Run<'_> {
         let replaces = match state {
             TargetState::Absent => false,
             TargetState::LinkToSource => copies,
-            _ => !current || rows.is_empty(),
+            // Even a copy that looks right: a deploy may write it again in place.
+            _ => true,
         };
         let own = self.store.get_targets_for_skill(&skill.local_id)?;
         let own = own.into_iter().find(|row| row.tool == step.agent);
@@ -1144,12 +1145,13 @@ fn check_links(from: &Path, place: &Path) -> Result<()> {
 /// Moves what is at `target` to `.replica-work/agent`, after noting where it
 /// was, and whether it holds anything that is neither in `source` nor `known`.
 fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) -> Result<()> {
+    let link = fs::read_link(target).ok();
     let our_link = match sync_engine::classify_target(target, Some(source))? {
         TargetState::Absent => return Ok(()),
-        TargetState::LinkToSource => true,
+        TargetState::LinkToSource => link,
         // Ours, to a folder that the skill has left.
-        TargetState::ForeignLink => fs::read_link(target)?.starts_with(central_repo::skills_dir()),
-        TargetState::RealDir | TargetState::RealFile => false,
+        TargetState::ForeignLink => link.filter(|to| to.starts_with(central_repo::skills_dir())),
+        TargetState::RealDir | TargetState::RealFile => None,
     };
     let mut aside = Aside {
         target: target.to_path_buf(),
@@ -1176,7 +1178,7 @@ fn set_aside(step: &AgentStep, target: &Path, source: &Path, known: &[FileMap]) 
     // Read only now, when nobody can edit it in its place. One that cannot be
     // read is saved as well.
     let unedited = match to.is_symlink() {
-        true => our_link,
+        true => our_link.is_some() && fs::read_link(&to).ok() == our_link,
         false => {
             to.is_dir()
                 && (sync_engine::copy_is_unedited(&to, source, &[]).unwrap_or(false)
@@ -1258,11 +1260,7 @@ fn return_aside(folder: &Path, aside: &Aside, saved: &Path) -> Result<()> {
     // The rest of a folder that could not be removed whole is only added to.
     if exists(target)? && !same_tree(target, folder) {
         // What a stop left of our own copying, or something new.
-        if same_tree(target, &aside.source) {
-            remove(target)?;
-        } else {
-            save(target, &aside.copy(saved))?;
-        }
+        save(target, &aside.copy(saved))?;
     }
     let parent = target.parent().context("agent folder has no parent")?;
     fs::create_dir_all(parent)?;
@@ -5018,7 +5016,7 @@ mod tests {
 
     #[test]
     fn an_edit_just_before_an_agent_folder_is_set_aside_is_saved() {
-        for case in ["copy", "other disk", "taken over", "link"] {
+        for case in ["copy", "other disk", "taken over", "link", "shared"] {
             let pair = Pair::new();
             let dir = pair.agent("replica", "alpha").join("s");
             match case {
@@ -5033,7 +5031,14 @@ mod tests {
                     take(&pair, "source", &id, "alpha");
                 }
                 _ => {
-                    given(&pair, "copy", &["alpha"]);
+                    let agents: &[_] = match case {
+                        "shared" => &["alpha", "beta"],
+                        _ => &["alpha"],
+                    };
+                    if case == "shared" {
+                        pair.share_agent_folder();
+                    }
+                    given(&pair, "copy", agents);
                     edit(&pair, "source", "s", "SKILL.md", "v2");
                 }
             }
@@ -5042,7 +5047,9 @@ mod tests {
             FAULTS.with(|now| now.borrow_mut().extend(other_disk));
             let _faulty = Faulty;
             let _hooked = hook(move |at| {
-                if at == "agent folder noted" {
+                // The second agent's turn comes after the first has written v2.
+                let now = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+                if at == "agent folder noted" && (case != "shared" || now == "v2") {
                     sync_engine::remove_target(&dir).unwrap();
                     write(&dir, "SKILL.md", "mine");
                 }
