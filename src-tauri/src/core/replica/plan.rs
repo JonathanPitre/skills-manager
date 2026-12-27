@@ -281,7 +281,10 @@ impl Library {
                     if incoming && record.path == entry.path {
                         return Ok(step(&record.local_id, Action::Unchanged));
                     }
-                    let edited = !incoming && !disk.is_some_and(|d| as_received(&d, record));
+                    // A move takes the folder's own links with it.
+                    let moved = record.path != entry.path;
+                    let edited = moved && disk.as_ref().is_some_and(|d| new_link(d, Some(record)))
+                        || !incoming && !disk.is_some_and(|d| as_received(&d, record));
                     return Ok(ItemStep {
                         save_copy: edited,
                         ..step(&record.local_id, Action::Update)
@@ -338,10 +341,18 @@ impl Library {
             });
         }
         if let Some(occupant) = &occupant {
-            if scanned(&self.root.join(occupant))?
-                .is_some_and(|disk| same_files(&disk.files, &entry.files))
-            {
-                return Ok(step(local_id, Action::Adopt));
+            let disk = scanned(&self.root.join(occupant))?;
+            if let Some(disk) = disk.filter(|d| same_files(&d.files, &entry.files)) {
+                // Adopting can still rename this folder, or leave the received one.
+                let renamed = *occupant != entry.path && new_link(&disk, record);
+                let left = match current {
+                    Some(received) => self.plan_delete(received)?.save_copy,
+                    None => false,
+                };
+                return Ok(ItemStep {
+                    save_copy: renamed || left,
+                    ..step(local_id, Action::Adopt)
+                });
             }
         }
         Ok(if replace.chose(&[&entry.name, &entry.path]) {
@@ -649,6 +660,13 @@ impl Library {
 
 fn as_received(disk: &Scan, record: &ReceivedSkill) -> bool {
     same_files(&disk.files, &record.files) && disk.links == record.links
+}
+
+/// Whether the folder holds a link it did not receive.
+fn new_link(disk: &Scan, record: Option<&ReceivedSkill>) -> bool {
+    disk.links
+        .iter()
+        .any(|link| record.map_or(true, |r| !r.links.contains(link)))
 }
 
 /// Name, description, icon and ordered members, never the sort order.
@@ -967,6 +985,61 @@ mod tests {
         let plan = plan_of(&pair, &package, &ReplaceChoice::default());
         assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Update, false)]);
         assert_eq!(plan.skills[0].path.as_deref(), Some("t"));
+    }
+
+    /// A link to a file outside the skill, which no package sends.
+    #[cfg(unix)]
+    fn link_in(pair: &Pair, name: &str) {
+        let link = folder(pair, "replica", name).join("notes");
+        std::os::unix::fs::symlink("/dev/null", link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_is_saved_when_its_folder_moves() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        link_in(&pair, "s");
+        assert_eq!(
+            outcomes(&plan(&pair).skills, "s"),
+            [(&Action::Unchanged, false)]
+        );
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let plan = plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&plan.skills, "s"), [(&Action::Update, true)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopting_a_folder_whose_case_changes_saves_its_link() {
+        let pair = Pair::new();
+        pair.skill("source", "s", &[("SKILL.md", "s")]);
+        pair.skill("replica", "S", &[("SKILL.md", "s")]);
+        let mut package = open(&pair);
+        package.manifest.skills[0].name = "S".into();
+        let adopted = |package: &Package| {
+            let plan = plan_of(&pair, package, &ReplaceChoice::default());
+            outcomes(&plan.skills, "S")[0].1
+        };
+        assert!(!adopted(&package));
+        link_in(&pair, "S");
+        assert!(adopted(&package));
+    }
+
+    #[test]
+    fn adopting_another_folder_saves_an_edited_received_one() {
+        let pair = Pair::new();
+        both(&pair, "s", &[("SKILL.md", "s")]);
+        receive(&pair, "s");
+        write(&folder(&pair, "replica", "t"), "SKILL.md", "s");
+        let mut package = open(&pair);
+        package.manifest.skills[0].path = "t".into();
+        let adopted = || plan_of(&pair, &package, &ReplaceChoice::default());
+        assert_eq!(outcomes(&adopted().skills, "s"), [(&Action::Adopt, false)]);
+        write(&folder(&pair, "replica", "s"), "SKILL.md", "mine");
+        assert_eq!(outcomes(&adopted().skills, "s"), [(&Action::Adopt, true)]);
     }
 
     #[test]
