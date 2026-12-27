@@ -1499,11 +1499,12 @@ fn save(from: &Path, to: &Path) -> Result<PathBuf> {
 fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     let partial = unused(&to.with_extension("partial"))?;
     copy_tree(from, &partial)?;
+    reached("copied");
     // On a disk that ignores case, `Notes` and `notes` become one.
-    let same = entries(from)? == entries(&partial)?;
+    let same = contents(from)? == contents(&partial)?;
     ensure!(
         same,
-        "the copy is incomplete: do two names differ only in case?"
+        "the copy differs: a file changed, or two names differ only in case"
     );
     fs::rename(&partial, to)?;
     reached("copied to another disk");
@@ -1517,14 +1518,23 @@ fn move_across_disks(from: &Path, to: &Path) -> Result<()> {
     remove(&rest)
 }
 
-/// How many files, folders and links `copy_tree` copies from `path`.
-fn entries(path: &Path) -> Result<usize> {
-    let mut count = 0;
+/// What `copy_tree` copies from `path`, without the names and permissions that
+/// another disk may change.
+fn contents(path: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     for entry in walkdir::WalkDir::new(path).follow_root_links(false) {
-        let kind = entry?.file_type();
-        count += usize::from(kind.is_file() || kind.is_dir() || kind.is_symlink());
+        let entry = entry?;
+        let (path, kind) = (entry.path(), entry.file_type());
+        if kind.is_symlink() {
+            found.push(fs::read_link(path)?.to_string_lossy().into_owned());
+        } else if kind.is_file() {
+            found.push(file_entry(path)?.sha256);
+        } else if kind.is_dir() {
+            found.push(String::new());
+        }
     }
-    Ok(count)
+    found.sort();
+    Ok(found)
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -1554,6 +1564,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         return Ok(());
     }
     let kind = fs::symlink_metadata(from)?.file_type();
+    // Only a folder is added to, and never one behind a link.
+    let folders = kind.is_dir() && to.is_dir() && !to.is_symlink();
+    ensure!(folders || !exists(to)?, "{} is already there", to.display());
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1566,7 +1579,6 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
     } else if kind.is_file() {
-        ensure!(!exists(to)?, "{} is already there", to.display());
         fs::copy(from, to)?;
     }
     Ok(())
@@ -4971,6 +4983,34 @@ mod tests {
             tree(dir.path()),
             owned(&[("to/SKILL.md", "s"), ("to/a/b.md", "b")])
         );
+    }
+
+    #[test]
+    fn an_edit_during_a_move_to_another_disk_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        write(&from, "SKILL.md", "v1");
+        let edited = from.clone();
+        let _hooked = hook(move |at| {
+            if at == "copied" {
+                write(&edited, "SKILL.md", "mine");
+            }
+        });
+        assert!(move_across_disks(&from, &to).is_err());
+        assert_eq!(tree(&from), owned(&[("SKILL.md", "mine")]));
+        assert!(!to.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_never_goes_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "from/notes/a.md", "a");
+        write(dir.path(), "outside/b.md", "b");
+        fs::create_dir(dir.path().join("to")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.path().join("to/notes")).unwrap();
+        assert!(copy_tree(&dir.path().join("from"), &dir.path().join("to")).is_err());
+        assert_eq!(tree(&dir.path().join("outside")), owned(&[("b.md", "b")]));
     }
 
     #[test]
