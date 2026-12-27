@@ -286,6 +286,8 @@ pub struct Package {
 }
 
 impl Package {
+    /// Manifest paths may hold names like `a:b.md`, which Windows reads as
+    /// drive-relative: check [`unsupported`] before joining any of them.
     pub fn open(path: &Path) -> Result<Package> {
         let file =
             fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -454,7 +456,9 @@ fn check_id(id: &str) -> Result<()> {
 fn check_path(path: &str) -> Result<()> {
     // A backslash is a separator on Windows.
     ensure!(!path.contains('\\'), "path has a backslash: {path}");
-    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    // Only a whole `C:` component is a drive; `a:b.md` is a Unix file name.
+    let drive = matches!(path.as_bytes(), [letter, b':'] | [letter, b':', b'/', ..]
+        if letter.is_ascii_alphabetic());
     ensure!(
         !drive && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
         "unsafe path: {path:?}"
@@ -467,7 +471,8 @@ fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(end, _)| &path[..end])
 }
 
-/// Why this skill cannot be stored on such a disk, or None.
+/// Why this skill cannot be stored on such a disk, or None. Callers must ask
+/// before joining any manifest path of the skill.
 pub fn unsupported(skill: &SkillEntry, windows: bool, ignores_case: bool) -> Option<String> {
     if windows {
         let bad = std::iter::once(&skill.path)
@@ -754,6 +759,18 @@ mod tests {
         pair.on("source", |store| {
             assert!(refusal(store, &pair).contains("backslash"));
         });
+    }
+
+    // Unix only: Windows cannot create these names.
+    #[cfg(unix)]
+    #[test]
+    fn a_colon_name_packs_and_opens() {
+        let pair = Pair::new();
+        pair.skill("source", "a:b", &[("SKILL.md", "s"), ("a:b.md", "x")]);
+        let package = Package::open(&pair.package()).unwrap();
+        let skill = &package.manifest.skills[0];
+        assert_eq!(skill.path, "a:b");
+        assert!(skill.files.contains_key("a:b.md"));
     }
 
     #[cfg(unix)]
@@ -1045,6 +1062,9 @@ mod tests {
         assert!(unsupported(&with(&["aux.md"]), true, true).is_some());
         assert!(unsupported(&with(&["a:b.md"]), true, true).is_some());
         assert!(unsupported(&with(&["a:b.md"]), false, false).is_none());
+        let mut colon = with(&["SKILL.md"]);
+        colon.path = "a:b".into();
+        assert!(unsupported(&colon, true, false).is_some());
         for files in [["A.md", "a.md"], ["D/x", "d/y"], ["A", "a/x"]] {
             assert!(
                 unsupported(&with(&files), false, true).is_some(),
