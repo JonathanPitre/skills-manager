@@ -1,6 +1,6 @@
 # SSH access to a Windows machine over Tailscale
 
-Tested on 2026-12-27: Windows 11 build 26300 (x64), `Microsoft.OpenSSH.Preview` 10.4.0.0, from Linux.
+Tested on 2026-12-27: Windows 11 build 26300 (x64), `Microsoft.OpenSSH.Preview` 10.4.0.0, from Linux. The steps come from one setup and have not been run start to finish on a clean PC.
 
 Replace:
 
@@ -69,7 +69,7 @@ ssh -i ~/.ssh/windows_ed25519 -o IdentitiesOnly=yes <WINDOWS_USER>@<WINDOWS_IP> 
 | The installer's firewall rule is still on | Run the `Disable-NetFirewallRule` line again as administrator, then check. Check after an OpenSSH update too. |
 | `winget` is not recognized over SSH | It was not on the PATH of the SSH session. Run it on the machine itself. |
 
-## Undo
+## Undo (not tested)
 
 ```powershell
 Remove-NetFirewallRule -Name sshd-tailscale
