@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -10,6 +11,7 @@ use crate::core::replica::plan::ReplaceChoice;
 use crate::core::replica::remote::{self, NoAnswer, Replica, SyncReport, UnknownHost};
 use crate::core::replica::state::{self, ReplicaStatus};
 use crate::core::replica::tailscale::{self, Machine};
+use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::SkillStore;
 
 /// The names of the machines this app is syncing now.
@@ -39,6 +41,61 @@ impl Drop for Syncing {
         syncing().remove(&self.1);
         let _ = self.0.emit("replicas-changed", ());
     }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// A change is sent when nothing else has changed for this long.
+const SETTLED_MS: i64 = 8_000;
+
+/// Keeps the machines that were synced before the same as this library.
+pub fn start_auto_sync(app: AppHandle, store: Arc<SkillStore>) {
+    tauri::async_runtime::spawn(async move {
+        let mut seen = (String::new(), 0);
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            let (app, store, last) = (app.clone(), store.clone(), seen.clone());
+            let round = tauri::async_runtime::spawn_blocking(move || auto_sync(&app, &store, last));
+            match round.await {
+                Ok(Ok(now)) => seen = now,
+                Ok(Err(err)) => log::warn!("automatic sync: {err:#}"),
+                Err(err) => log::warn!("automatic sync: {err}"),
+            }
+        }
+    });
+}
+
+/// `seen` is the library at the last look, and since when it is like that.
+fn auto_sync(
+    app: &AppHandle,
+    store: &SkillStore,
+    seen: (String, i64),
+) -> anyhow::Result<(String, i64)> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let Some(library) = remote::library_to_sync(store)? else {
+        return Ok(seen);
+    };
+    if library != seen.0 {
+        return Ok((library, now));
+    }
+    let mut due = remote::list(store)?;
+    due.retain(|replica| replica.is_due(&library, now));
+    if due.is_empty()
+        || (0..SETTLED_MS).contains(&(now - seen.1))
+        // Something is changing the library now, and a sync could fail on it.
+        || RepoLock::acquire("automatic sync").is_err()
+    {
+        return Ok(seen);
+    }
+    for replica in due {
+        let Ok(_syncing) = Syncing::start(app.clone(), replica.name.clone()) else {
+            continue;
+        };
+        let (name, target) = (&replica.name, Some(replica.target.as_str()));
+        if let Err(err) = remote::sync(store, name, target, ReplaceChoice::default(), false) {
+            log::info!("automatic sync: {name}: {err:#}");
+        }
+    }
+    Ok(seen)
 }
 
 /// `not_found` means that the machine answers, but has no Skills Manager.

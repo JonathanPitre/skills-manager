@@ -12,9 +12,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::apply::ApplyReport;
-use super::package::{pack_for, PROTOCOL};
+use super::package::{fingerprint, pack_for, PROTOCOL};
 use super::plan::{Action, AgentAction, ReplaceChoice};
-use super::state::ReplicaStatus;
+use super::state::{self, ReplicaStatus};
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::with_repo_lock;
 use crate::core::{central_repo, host_process};
@@ -45,6 +45,14 @@ pub struct Replica {
     /// What else that sync left out: `<skill>`, or `<skill> (<agent>)`.
     #[serde(default)]
     pub left_out: Vec<String>,
+    /// The library's [`fingerprint`] at the last sync, if nothing failed.
+    #[serde(default)]
+    pub sent: Option<String>,
+    #[serde(default)]
+    pub tried_at: Option<i64>,
+    /// Syncs that failed since the last good one.
+    #[serde(default)]
+    pub failures: u32,
 }
 
 #[derive(Serialize)]
@@ -110,6 +118,9 @@ pub fn add(
         last_error: None,
         differing: Vec::new(),
         left_out: Vec::new(),
+        sent: None,
+        tried_at: None,
+        failures: 0,
     };
     connect(target, ask)?;
     let status = match cli {
@@ -173,13 +184,14 @@ pub fn sync(
             "'{name}' was removed or changed while this sync waited"
         );
     }
+    let sent = (!dry_run).then(|| fingerprint(store));
     let mut done =
         ask_status(&replica).and_then(|status| send(store, &replica, &status, replace, dry_run));
     if !dry_run {
         let noted = update(store, |replicas| {
             // It may have been removed meanwhile.
             if let Some(replica) = replicas.iter_mut().find(|r| same(r)) {
-                replica.note(&done);
+                replica.note(&done, sent);
             }
             Ok(())
         });
@@ -190,23 +202,42 @@ pub fn sync(
     done
 }
 
+/// The library as [`Replica::is_due`] takes it. None if it syncs nothing by itself.
+pub fn library_to_sync(store: &SkillStore) -> Result<Option<String>> {
+    let any = list(store)?.iter().any(|r| r.last_synced_at.is_some());
+    Ok((any && !state::is_replica()).then(|| fingerprint(store)))
+}
+
 impl Replica {
-    fn note(&mut self, done: &Result<SyncReport>) {
-        let done = match done {
-            Ok(done) => done,
-            Err(err) => {
-                self.last_error = Some(format!("{err:#}"));
-                return;
+    /// Whether it should get `library` without being asked. The first sync is
+    /// the user's, and after a failure the next try waits 1 to 16 minutes.
+    pub fn is_due(&self, library: &str, now: i64) -> bool {
+        let wait = 30_000 << self.failures.min(5);
+        let tried = now - self.tried_at.unwrap_or_default();
+        self.last_synced_at.is_some()
+            && self.sent.as_deref() != Some(library)
+            && (self.failures == 0 || !(0..wait).contains(&tried))
+    }
+
+    fn note(&mut self, done: &Result<SyncReport>, sent: Option<String>) {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.tried_at = Some(now);
+        self.last_error = match done {
+            Ok(done) => {
+                self.last_synced_at = Some(now);
+                self.differing = done.differing.clone();
+                self.left_out = done.left_out.clone();
+                let failed = done.report.failed.iter();
+                let failed: Vec<_> = failed
+                    .map(|f| format!("{}: {}", f.name, f.message))
+                    .collect();
+                (!failed.is_empty()).then(|| failed.join("; "))
             }
+            Err(err) => Some(format!("{err:#}")),
         };
-        let failed = done.report.failed.iter();
-        let failed: Vec<_> = failed
-            .map(|f| format!("{}: {}", f.name, f.message))
-            .collect();
-        self.last_error = (!failed.is_empty()).then(|| failed.join("; "));
-        self.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
-        self.differing = done.differing.clone();
-        self.left_out = done.left_out.clone();
+        let failed = self.last_error.is_some();
+        self.failures = if failed { self.failures + 1 } else { 0 };
+        self.sent = sent.filter(|_| !failed);
     }
 }
 
@@ -558,4 +589,35 @@ fn check_command(cli: &str) -> Result<()> {
         "not a command: {cli:?}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_library_is_due_and_a_failed_sync_waits() {
+        let mut replica: Replica = serde_json::from_value(serde_json::json!({
+            "name": "vps", "target": "vps", "cli": "cli", "last_synced_at": null,
+            "last_error": null, "differing": [],
+        }))
+        .unwrap();
+        assert!(!replica.is_due("a", 0)); // The first sync is the user's.
+        replica.last_synced_at = Some(0);
+        assert!(replica.is_due("a", 0));
+        replica.sent = Some("a".into());
+        assert!(!replica.is_due("a", 0));
+        assert!(replica.is_due("b", 0));
+
+        let minute = 60_000;
+        for minutes in [1, 2, 4, 8, 16, 16] {
+            replica.note(&Err(anyhow::anyhow!("No route to host")), Some("b".into()));
+            let tried = replica.tried_at.unwrap();
+            assert!(!replica.is_due("b", tried + minutes * minute - 1));
+            assert!(replica.is_due("b", tried + minutes * minute));
+            assert!(replica.is_due("b", tried - 1)); // The clock was set back.
+        }
+        // What a failed sync left there is unknown.
+        assert_eq!(replica.sent, None);
+    }
 }

@@ -289,7 +289,7 @@ export function Machines() {
   const [removing, setRemoving] = useState<api.Replica>();
   /** What `own` was when asked. */
   const [leaving, setLeaving] = useState<api.ReplicaStatus | string>();
-  const loads = useRef({ started: 0, shown: 0 });
+  const loads = useRef({ started: 0, status: 0, rows: 0 });
 
   const fail = useCallback(
     (error: unknown) => {
@@ -300,25 +300,35 @@ export function Machines() {
 
   const load = useCallback(async () => {
     const turn = ++loads.current.started;
+    /** Whether this answer is newer than what is on screen. */
+    const newer = (part: "status" | "rows") => {
+      if (turn < loads.current[part]) return false;
+      loads.current[part] = turn;
+      return true;
+    };
     const show = (status: api.ReplicaStatus | string) => {
-      if (turn < loads.current.shown) return;
-      loads.current.shown = turn;
-      setOwn(status);
+      if (newer("status")) setOwn(status);
     };
     // This one can take long: the rows, or a later one, would be old by then.
     void api.getReplicaStatus().then(show, (error) => show(getErrorMessage(error, t("common.error"))));
-    const rows = await api.listReplicas();
-    setReplicas(rows);
-    setUnread(undefined);
-    return rows;
+    try {
+      const rows = await api.listReplicas();
+      if (newer("rows")) {
+        setReplicas(rows);
+        setUnread(undefined);
+      }
+      return rows;
+    } catch (error) {
+      if (newer("rows")) {
+        setReplicas((rows) => rows ?? []);
+        setUnread(getErrorMessage(error, t("common.error")));
+      }
+      throw error;
+    }
   }, [t]);
 
   useEffect(() => {
-    const reload = () =>
-      void load().catch((error) => {
-        setReplicas((rows) => rows ?? []);
-        setUnread(getErrorMessage(error, t("common.error")));
-      });
+    const reload = () => void load().catch(() => {});
     reload();
     const events = ["replicas-changed", "app-files-changed"].map((event) => listen(event, reload));
     // A sync into this library that changes no files sends no event. "x ago" grows too.
@@ -327,7 +337,7 @@ export function Machines() {
       clearInterval(tick);
       events.forEach((event) => void event.then((stop) => stop(), () => {}));
     };
-  }, [load, t]);
+  }, [load]);
 
   const sync = async (machine: { name: string; target: string }, replace: string[] = []) => {
     const { name } = machine;
