@@ -142,7 +142,7 @@ esac
     };
     let sent_files = || {
         let zip = zip::ZipArchive::new(std::fs::File::open(&sent).unwrap()).unwrap();
-        let count = zip.file_names().filter(|n| n.starts_with("files/")).count();
+        let count = zip.file_names().filter(|n| n.as_ref().unwrap().starts_with("files/")).count();
         count
     };
     let actions = |report: &serde_json::Value| -> Vec<(String, String)> {
