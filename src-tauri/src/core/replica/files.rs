@@ -113,6 +113,11 @@ pub struct Scan {
 }
 
 pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
+    scan_with(skill, rules, file_entry)
+}
+
+/// [`scan`], with `read` to say what is in each file.
+pub(super) fn scan_with(skill: &Path, rules: &IgnoreRules, read: ReadFile) -> Result<Scan> {
     let root = canonical_dir(skill)?;
     let mut scan = Scan {
         files: FileMap::new(),
@@ -147,7 +152,7 @@ pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
             if kind.is_symlink() {
                 scan.links.push(relative.clone());
             }
-            let file = file_entry(entry.path())
+            let file = read(entry.path())
                 .with_context(|| format!("cannot read {}", entry.path().display()))?;
             scan.files.insert(relative, file);
         } else {
@@ -160,16 +165,21 @@ pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
     Ok(scan)
 }
 
-/// An unknown execute bit (Windows) matches either value.
+impl FileEntry {
+    /// An unknown execute bit (Windows) matches either value.
+    pub fn same(&self, other: &FileEntry) -> bool {
+        self.sha256 == other.sha256
+            && (self.executable.is_none()
+                || other.executable.is_none()
+                || self.executable == other.executable)
+    }
+}
+
 pub fn same_files(a: &FileMap, b: &FileMap) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b).all(|((path_a, a), (path_b, b))| {
-            path_a == path_b
-                && a.sha256 == b.sha256
-                && (a.executable.is_none()
-                    || b.executable.is_none()
-                    || a.executable == b.executable)
-        })
+        && a.iter()
+            .zip(b)
+            .all(|((path_a, a), (path_b, b))| path_a == path_b && a.same(b))
 }
 
 fn canonical_dir(skill: &Path) -> Result<std::path::PathBuf> {
@@ -202,15 +212,28 @@ fn relative_path(skill: &Path, path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+pub(super) type ReadFile = fn(&Path) -> std::io::Result<FileEntry>;
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn executable(meta: &fs::Metadata) -> Option<bool> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0);
+    #[cfg(not(unix))]
+    None
+}
+
+/// Tells whether a file changed, without reading it: no hash, but its time and size.
+pub(super) fn file_stamp(path: &Path) -> std::io::Result<FileEntry> {
+    let meta = fs::metadata(path)?;
+    Ok(FileEntry {
+        sha256: format!("{:?} {}", meta.modified()?, meta.len()),
+        executable: executable(&meta),
+    })
+}
+
 pub(super) fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
     let mut file = fs::File::open(path)?;
-    #[cfg(unix)]
-    let executable = {
-        use std::os::unix::fs::PermissionsExt;
-        Some(file.metadata()?.permissions().mode() & 0o111 != 0)
-    };
-    #[cfg(not(unix))]
-    let executable = None;
+    let executable = executable(&file.metadata()?);
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     Ok(FileEntry {

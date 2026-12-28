@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
-use super::files::{scan, FileMap, IgnoreRules};
+use super::files::{file_entry, file_stamp, same_files, scan_with, FileMap, IgnoreRules, ReadFile};
+use super::plan::ReplaceChoice;
 use super::state::{self, SourceInfo};
 use crate::core::git_backup::default_device_name;
 use crate::core::git_fetcher::validate_git_url;
@@ -34,6 +35,10 @@ pub struct Manifest {
     pub source: SourceInfo,
     pub skills: Vec<SkillEntry>,
     pub presets: Vec<PresetEntry>,
+    /// Set by a source that sends the package itself: what to replace. Files
+    /// may then be missing, as the replica has them or this is a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<ReplaceChoice>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,10 +77,53 @@ pub struct PackReport {
 
 /// Writes the whole library to `out`, or nothing at all.
 pub fn pack(store: &SkillStore, out: &Path) -> Result<PackReport> {
-    with_repo_lock("pack replica", || pack_locked(store, out))
+    with_repo_lock("pack replica", || pack_locked(store, out, None, |_| true))
 }
 
-fn pack_locked(store: &SkillStore, out: &Path) -> Result<PackReport> {
+/// Like [`pack`], for a replica that holds the skills in `held`, by path. A
+/// preview has no files at all.
+pub(super) fn pack_for(
+    store: &SkillStore,
+    out: &Path,
+    held: &BTreeMap<String, FileMap>,
+    replace: ReplaceChoice,
+    dry_run: bool,
+) -> Result<PackReport> {
+    let differs = |skill: &SkillEntry| {
+        let held = held.get(&skill.path);
+        !dry_run && !held.is_some_and(|files| same_files(files, &skill.files))
+    };
+    with_repo_lock("pack replica", || {
+        pack_locked(store, out, Some(replace), differs)
+    })
+}
+
+/// Changes with anything a package would hold. Reads no skill file, so it is
+/// cheap, but a file that is written again counts as changed.
+pub(super) fn fingerprint(store: &SkillStore) -> String {
+    let content = match read_library(store, file_stamp) {
+        Ok(library) => serde_json::to_string(&(library.skills, library.presets)),
+        // A sync would fail too, and tell why.
+        Err(err) => Ok(format!("{err:#}")),
+    };
+    hex::encode(Sha256::digest(content.unwrap_or_default()))
+}
+
+struct Library {
+    skills: Vec<SkillEntry>,
+    presets: Vec<PresetEntry>,
+    /// Where to read each hash from.
+    sources: BTreeMap<String, PathBuf>,
+    skipped_links: Vec<String>,
+}
+
+/// `needs_files` tells which skills' files go in the package.
+fn pack_locked(
+    store: &SkillStore,
+    out: &Path,
+    sent: Option<ReplaceChoice>,
+    needs_files: impl Fn(&SkillEntry) -> bool,
+) -> Result<PackReport> {
     if state::is_replica() {
         match state::current() {
             Ok(Some(state)) => bail!(
@@ -85,6 +133,38 @@ fn pack_locked(store: &SkillStore, out: &Path) -> Result<PackReport> {
             _ => bail!("this library's replica state cannot be read, so it cannot pack"),
         }
     }
+    let library = read_library(store, file_entry)?;
+    let mut sources = library.sources;
+    let manifest = Manifest {
+        protocol: PROTOCOL,
+        source: SourceInfo {
+            id: source_id(store)?,
+            name: default_device_name(),
+        },
+        skills: library.skills,
+        presets: library.presets,
+        sent,
+    };
+    // Never write what `open` refuses.
+    check(&manifest)?;
+    let needed: BTreeSet<&str> = manifest
+        .skills
+        .iter()
+        .filter(|skill| needs_files(skill))
+        .flat_map(|skill| skill.files.values())
+        .map(|file| file.sha256.as_str())
+        .collect();
+    sources.retain(|sha256, _| needed.contains(sha256.as_str()));
+    write_package(&manifest, &sources, out)?;
+    Ok(PackReport {
+        path: out.to_path_buf(),
+        skills: manifest.skills.len(),
+        presets: manifest.presets.len(),
+        skipped_links: library.skipped_links,
+    })
+}
+
+fn read_library(store: &SkillStore, read: ReadFile) -> Result<Library> {
     let records = store.get_all_skills()?;
     // A replica would take an empty package as "delete everything".
     ensure!(!records.is_empty(), "the library is empty; nothing to pack");
@@ -106,7 +186,7 @@ fn pack_locked(store: &SkillStore, out: &Path) -> Result<PackReport> {
         agents.sort();
         agents.dedup();
         let name = record.name.clone();
-        let (skill, links) = skill_entry(record, tags, agents, &mut sources)
+        let (skill, links) = skill_entry(record, tags, agents, read, &mut sources)
             .with_context(|| format!("cannot pack skill '{name}'"))?;
         skipped_links.extend(links.iter().map(|link| format!("{}/{link}", skill.path)));
         skills.push(skill);
@@ -126,23 +206,10 @@ fn pack_locked(store: &SkillStore, out: &Path) -> Result<PackReport> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-
-    let manifest = Manifest {
-        protocol: PROTOCOL,
-        source: SourceInfo {
-            id: source_id(store)?,
-            name: default_device_name(),
-        },
+    Ok(Library {
         skills,
         presets,
-    };
-    // Never write what `open` refuses.
-    check(&manifest)?;
-    write_package(&manifest, &sources, out)?;
-    Ok(PackReport {
-        path: out.to_path_buf(),
-        skills: manifest.skills.len(),
-        presets: manifest.presets.len(),
+        sources,
         skipped_links,
     })
 }
@@ -153,10 +220,11 @@ fn skill_entry(
     record: SkillRecord,
     tags: Vec<String>,
     agents: Vec<String>,
+    read: ReadFile,
     sources: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(SkillEntry, Vec<String>)> {
     let dir = PathBuf::from(&record.central_path);
-    let found = scan(&dir, &IgnoreRules::from_dir(&dir)?)?;
+    let found = scan_with(&dir, &IgnoreRules::from_dir(&dir)?, read)?;
     ensure!(
         !found.files.is_empty(),
         "{} has no files to send",
@@ -320,13 +388,13 @@ impl Package {
                 .with_context(|| format!("cannot unpack {name}"))?;
             ensure!(found == sha256, "{name} does not match its hash");
         }
-        if let Some(sha256) = wanted.first() {
+        if let Some(sha256) = wanted.first().filter(|_| manifest.sent.is_none()) {
             bail!("the package is missing files/{sha256}");
         }
         Ok(Package { manifest, files })
     }
 
-    /// Where the file with this hash was unpacked.
+    /// Where the file with this hash was unpacked, if it was sent.
     pub fn file(&self, sha256: &str) -> PathBuf {
         self.files.path().join(sha256)
     }
@@ -602,6 +670,47 @@ mod tests {
         assert_eq!(preset.icon.as_deref(), Some("i"));
         assert_eq!(preset.sort_order, 3);
         assert_eq!(preset.skills, [id]);
+    }
+
+    #[test]
+    fn the_fingerprint_changes_only_with_what_is_sent() {
+        let pair = Pair::new();
+        let files = [("SKILL.md", "s"), (".gitignore", "log\n")];
+        let id = pair.skill("source", "one", &files);
+        let folder = pair.library("source").join("one");
+        let deployed = pair.agent("source", "alpha").join("one");
+        pair.on("source", |store| {
+            let start = fingerprint(store);
+            write(&folder, "log", "ignored");
+            store.set_setting("anything", "else").unwrap();
+            assert_eq!(fingerprint(store), start);
+
+            write(&folder, "SKILL.md", "longer");
+            let edited = fingerprint(store);
+            assert_ne!(edited, start);
+
+            // Turned on for an agent: no library file changes.
+            write(&deployed, "SKILL.md", "longer");
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: "t".into(),
+                    skill_id: id,
+                    tool: "alpha".into(),
+                    target_path: deployed.to_string_lossy().into_owned(),
+                    mode: "copy".into(),
+                    status: "ok".into(),
+                    synced_at: None,
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+            assert_ne!(fingerprint(store), edited);
+            std::fs::remove_dir_all(&deployed).unwrap();
+            assert_eq!(fingerprint(store), edited);
+
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert_ne!(fingerprint(store), edited);
+        });
     }
 
     #[test]

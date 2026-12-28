@@ -1,0 +1,38 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "schedule:weekly"],
+  "minimumReleaseAge": "7 days",
+  "platformAutomerge": false,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": { "labels": ["security"], "prConcurrentLimit": 5 },
+  "packageRules": [
+    {
+      "description": "Merge patch and minor updates once CI passes",
+      "matchManagers": ["npm", "cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "{{manager}} minor and patch updates",
+      "automerge": true
+    },
+    {
+      "description": "0.x minor bumps can be breaking: one PR each, reviewed by hand",
+      "matchManagers": ["npm", "cargo"],
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "/^[~^]?0\\./",
+      "groupName": null,
+      "automerge": false
+    },
+    {
+      "description": "Keep Tauri npm and Rust packages in step. PR checks do not run `tauri build`, so review by hand",
+      "matchManagers": ["npm", "cargo"],
+      "matchPackageNames": ["@tauri-apps/**", "tauri", "tauri-build", "tauri-plugin-*"],
+      "groupName": "Tauri",
+      "automerge": false
+    },
+    {
+      "description": "The release workflow uses these actions and PR checks do not run it, so review by hand",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "automerge": false
+    }
+  ]
+}

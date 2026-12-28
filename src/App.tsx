@@ -16,6 +16,7 @@ import { InstallSkills } from "./views/InstallSkills";
 import { Settings } from "./views/Settings";
 import { ProjectDetail } from "./views/ProjectDetail";
 import { Backup } from "./views/Backup";
+import { Machines } from "./views/Machines";
 
 function ThemedToaster() {
   const { resolvedTheme } = useThemeContext();
@@ -47,6 +48,7 @@ function App() {
               <Route path="/global-workspace" element={<WorkspaceView />} />
               <Route path="/global-workspace/:agentKey" element={<WorkspaceView />} />
               <Route path="/install" element={<InstallSkills />} />
+              <Route path="/machines" element={<Machines />} />
               <Route path="/backup" element={<Backup />} />
               <Route path="/project/:id" element={<ProjectDetail />} />
               <Route path="/settings" element={<Settings />} />

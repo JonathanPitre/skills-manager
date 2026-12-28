@@ -1,5 +1,6 @@
 //! A replica's role and received records, under `base_dir()/replica/`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ pub fn refuse_git_sync() -> Result<()> {
     bail!("Git sync is paused: this library is {replica}; run `replica leave` to sync it with Git again")
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ReplicaStatus {
     pub protocol: u32,
     pub source: Option<SourceInfo>,
@@ -82,10 +83,13 @@ pub struct ReplicaStatus {
     pub edited: Vec<String>,
     pub saved_copies: Option<PathBuf>,
     pub git_paused: bool,
+    /// What every skill in the library holds, by path. Only when asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<BTreeMap<String, FileMap>>,
 }
 
 /// Reads only.
-pub fn status(store: &SkillStore) -> Result<ReplicaStatus> {
+pub fn status(store: &SkillStore, files: bool) -> Result<ReplicaStatus> {
     let state = current()?;
     let records: Vec<ReceivedSkill> = read_records("skills")?;
     let root = central_repo::skills_dir();
@@ -108,7 +112,19 @@ pub fn status(store: &SkillStore) -> Result<ReplicaStatus> {
         skills: records.len(),
         edited,
         saved_copies: exists(&saved)?.then_some(saved),
+        files: files.then(|| library_files(&rows)),
     })
+}
+
+/// A skill that cannot be read is left out, so the source sends it whole.
+fn library_files(rows: &SkillRows) -> BTreeMap<String, FileMap> {
+    rows.iter()
+        .filter_map(|(_, skill)| {
+            let path = sync_metadata::relative_skill_path(&skill.central_path).ok()?;
+            let disk = scanned(Path::new(&skill.central_path)).ok()??;
+            Some((path, disk.files))
+        })
+        .collect()
 }
 
 /// Whether the skill's folder is there but no longer holds what was received.
@@ -121,14 +137,28 @@ fn is_edited(root: &Path, rows: &SkillRows, record: &ReceivedSkill) -> Result<bo
 
 /// Makes this library no replica any more. Skills, presets, agent folders and
 /// saved copies stay, apart from what a stopped apply left to finish. Returns
-/// the agent folder that could not be put back.
-pub fn leave(store: &SkillStore) -> Result<Option<Failure>> {
+/// the agent folder that could not be put back. With `source`, a library that
+/// became a copy of another one since is left alone. An empty `source` stands
+/// for an unknown one: then only a library whose status cannot be read leaves.
+pub fn leave(store: &SkillStore, source: Option<&str>) -> Result<Option<Failure>> {
     sync_metadata::with_repo_lock("leave replica", || {
         // Not `current`: a damaged state file must not pause Git for good.
         ensure!(
             exists(&dir().join("state.json"))?,
             "this library is not a replica"
         );
+        let now = match source {
+            None => None,
+            Some("") => status(store, false).ok().and_then(|status| status.source),
+            Some(_) => current().ok().flatten().map(|state| state.source),
+        };
+        if let Some(now) = now {
+            ensure!(
+                source == Some(now.id.as_str()),
+                "this library is a copy of {} now",
+                now.name
+            );
+        }
         let lost = apply::finish_stopped(store, &apply::new_saved_dir()?)?;
         forget().map_err(|err| apply::with_failures(err, lost.as_slice()))?;
         Ok(lost)
@@ -260,7 +290,7 @@ mod tests {
             });
             let before = kept(&pair);
             pair.on("replica", |store| {
-                assert!(leave(store).unwrap().is_none());
+                assert!(leave(store, None).unwrap().is_none());
                 assert!(!dir().exists());
                 assert!(!is_replica());
                 assert_eq!(auto_backup::is_enabled(store), enabled);
@@ -277,7 +307,7 @@ mod tests {
     fn after_leaving_identical_skills_are_adopted_again() {
         let pair = Pair::new();
         sync_one_skill(&pair);
-        pair.on("replica", |store| drop(leave(store).unwrap()));
+        pair.on("replica", |store| drop(leave(store, None).unwrap()));
         let report = sync(&pair);
         assert!(report.plan.skills[0].action == Action::Adopt);
         assert!(report.saved_to.is_none());
@@ -287,19 +317,24 @@ mod tests {
     fn only_a_replica_can_leave() {
         let pair = Pair::new();
         pair.on("replica", |store| {
-            let err = leave(store).err().unwrap();
+            let err = leave(store, None).err().unwrap();
             assert!(err.to_string().contains("not a replica"), "{err:#}");
         });
     }
 
     #[test]
-    fn a_damaged_state_file_does_not_keep_a_replica() {
-        let pair = Pair::new();
-        pair.on("replica", |store| {
-            write(&dir(), "state.json", "{");
-            leave(store).unwrap();
-            assert!(!is_replica());
-        });
+    fn a_damaged_file_does_not_keep_a_replica() {
+        for damage in ["state.json", "skills/damaged.json"] {
+            let pair = Pair::new();
+            sync_one_skill(&pair);
+            pair.on("replica", |store| {
+                let err = leave(store, Some("")).err().unwrap();
+                assert!(err.to_string().contains("is a copy of"), "{err:#}");
+                write(&dir(), damage, "{");
+                leave(store, Some("")).unwrap();
+                assert!(!is_replica());
+            });
+        }
     }
 
     #[test]
@@ -310,10 +345,10 @@ mod tests {
             // A file where the work folder goes cannot be cleared away.
             let work = central_repo::skills_dir().join(".replica-work");
             write(&central_repo::skills_dir(), ".replica-work", "?");
-            assert!(leave(store).is_err());
+            assert!(leave(store, None).is_err());
             assert!(current().unwrap().is_some());
             fs::remove_file(work).unwrap();
-            leave(store).unwrap();
+            leave(store, None).unwrap();
             assert!(!is_replica());
         });
     }
@@ -339,10 +374,10 @@ mod tests {
                 mode(0o755);
                 return;
             }
-            assert!(leave(store).is_err());
+            assert!(leave(store, None).is_err());
             assert!(current().unwrap().is_some());
             mode(0o755);
-            leave(store).unwrap();
+            leave(store, None).unwrap();
             assert!(!dir().exists());
         });
     }
@@ -351,7 +386,7 @@ mod tests {
     fn status_on_a_machine_that_is_no_replica_has_no_source() {
         let pair = Pair::new();
         pair.on("replica", |store| {
-            let status = status(store).unwrap();
+            let status = status(store, false).unwrap();
             assert_eq!(status.protocol, PROTOCOL);
             assert_eq!(status.source, None);
             assert_eq!(status.last_applied_at, None);
@@ -392,7 +427,7 @@ mod tests {
         let before = kept(&pair);
         pair.on("replica", |store| {
             let rows = store.get_all_skills().unwrap().len();
-            let found = status(store).unwrap();
+            let found = status(store, false).unwrap();
             let state = current().unwrap().unwrap();
             assert_eq!(found.source, Some(state.source));
             assert_eq!(found.last_applied_at, Some(state.last_applied_at));
@@ -417,7 +452,7 @@ mod tests {
             mode(0o000);
             // Root reads it anyway.
             if fs::File::open(&file).is_err() {
-                assert_eq!(status(store).unwrap().edited, ["s"]);
+                assert_eq!(status(store, false).unwrap().edited, ["s"]);
             }
             mode(0o644);
         });
@@ -428,7 +463,7 @@ mod tests {
         let pair = Pair::new();
         pair.on("replica", |store| {
             write(&dir(), "state.json", "{");
-            assert!(status(store).is_err());
+            assert!(status(store, false).is_err());
         });
     }
 
