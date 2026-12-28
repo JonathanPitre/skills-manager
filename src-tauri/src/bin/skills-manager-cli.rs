@@ -130,8 +130,8 @@ enum ReplicasCommand {
     List,
     /// Make a replica the same as this library
     ///
-    /// Sends only the skills that differ. Result: `name`, `skipped_links`,
-    /// `differing` and `left_out` (as in `replicas list`), `warning` (null, or
+    /// Sends only the skills that differ. Result: `name`, `target`,
+    /// `skipped_links`, `differing` and `left_out` (as in `replicas list`), `warning` (null, or
     /// why `replicas list` does not show this sync), and the fields of
     /// `replica apply` there. If `failed` is not empty the exit code is 1, and
     /// the other items stay applied.
@@ -4725,7 +4725,7 @@ fn run_replica(args: ReplicaArgs, store: &SkillStore, json: bool) -> anyhow::Res
             print_json(&replica_state::status(store, files)?, json);
         }
         ReplicaCommand::Leave => {
-            let failed: Vec<Failure> = replica_state::leave(store)?.into_iter().collect();
+            let failed: Vec<Failure> = replica_state::leave(store, None)?.into_iter().collect();
             let report = LeaveReport {
                 left: true,
                 git_paused: replica_state::is_replica(),

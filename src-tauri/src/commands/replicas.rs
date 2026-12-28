@@ -180,10 +180,13 @@ pub async fn get_replica_status(
 
 /// Makes this library its own again. Returns what could not be finished.
 #[tauri::command]
-pub async fn leave_source(store: State<'_, Arc<SkillStore>>) -> Result<Option<String>, AppError> {
+pub async fn leave_source(
+    source: Option<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Option<String>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let lost = state::leave(&store).map_err(failed)?;
+        let lost = state::leave(&store, source.as_deref()).map_err(failed)?;
         Ok(lost.map(|lost| format!("{}: {}", lost.name, lost.message)))
     })
     .await?

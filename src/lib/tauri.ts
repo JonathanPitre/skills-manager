@@ -976,7 +976,7 @@ export type AddReplicaAnswer =
 
 /** What this library is itself a copy of, if anything. */
 export interface ReplicaStatus {
-  source: { name: string } | null;
+  source: { id: string; name: string } | null;
   last_applied_at: number | null;
   saved_copies: string | null;
 }
@@ -1004,8 +1004,8 @@ export const removeReplica = ({ name, target }: Machine) => invoke<void>("remove
 
 export const getReplicaStatus = () => invoke<ReplicaStatus>("get_replica_status");
 
-/** Returns what could not be finished. */
-export const leaveSource = () => invoke<string | null>("leave_source");
+/** `source` is the id of the one shown. Returns what could not be finished. */
+export const leaveSource = (source?: string) => invoke<string | null>("leave_source", { source });
 
 export const openSavedCopies = () => invoke<void>("open_saved_copies");
 

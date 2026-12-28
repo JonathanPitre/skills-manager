@@ -4255,7 +4255,7 @@ mod tests {
         edit(&pair, "source", "s", "SKILL.md", "v2");
         stop_at(&pair, &pair.package(), "first rename");
         pair.on("replica", |store| {
-            assert!(state::leave(store).unwrap().is_none());
+            assert!(state::leave(store, None).unwrap().is_none());
             assert!(!work_dir().exists());
             assert_eq!(tree(&central_repo::skills_dir().join("s")), owned(V1));
             // The row that the launch dropped, or the next metadata write would
@@ -4285,7 +4285,7 @@ mod tests {
                     });
                     if leaves {
                         pair.on("replica", |store| {
-                            assert!(state::leave(store).unwrap().is_none())
+                            assert!(state::leave(store, None).unwrap().is_none())
                         });
                     } else {
                         run(&pair, &package, &all(), false);
@@ -4306,7 +4306,7 @@ mod tests {
         stop_at(&pair, &pair.package(), "agent folder set aside");
         let _faulty = faults(&pair, &["other disk", "put back"]);
         pair.on("replica", |store| {
-            let lost = state::leave(store).unwrap().unwrap();
+            let lost = state::leave(store, None).unwrap().unwrap();
             assert_eq!(lost.name, "s");
             assert!(lost.message.contains("cannot put back"), "{}", lost.message);
             assert!(!state::is_replica());
@@ -4334,7 +4334,7 @@ mod tests {
             mode(0o555);
             // Root removes it anyway.
             let root = fs::File::create(records.join("probe")).is_ok();
-            let left = state::leave(store);
+            let left = state::leave(store, None);
             if records.exists() {
                 mode(0o755);
             }
@@ -5300,7 +5300,7 @@ mod tests {
         pair.on("replica", |store| {
             let refused = apply(store, &package, &all(), false).err().unwrap();
             assert!(format!("{refused:#}").contains("is a link"), "{refused:#}");
-            assert!(state::leave(store).is_err());
+            assert!(state::leave(store, None).is_err());
         });
         assert_eq!(tree(&outside), owned(&[("notes.md", "mine")]));
         assert_eq!(saved(&pair), []);
@@ -5327,7 +5327,7 @@ mod tests {
         assert!(stopped.is_err());
         drop(hooked);
         pair.on("replica", |store| {
-            assert!(state::leave(store).unwrap().is_none());
+            assert!(state::leave(store, None).unwrap().is_none());
             assert_eq!(store.get_all_skills().unwrap().len(), 1);
         });
         assert_eq!(files(&pair, "s"), []);

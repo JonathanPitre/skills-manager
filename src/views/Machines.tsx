@@ -283,7 +283,9 @@ export function Machines() {
   const [preview, setPreview] = useState<{ report: api.SyncReport; added: boolean }>();
   const [previewing, setPreviewing] = useState<string>();
   const [removing, setRemoving] = useState<api.Replica>();
-  const [leaving, setLeaving] = useState(false);
+  /** What `own` was when asked. */
+  const [leaving, setLeaving] = useState<api.ReplicaStatus | string>();
+  const loads = useRef({ started: 0, shown: 0 });
 
   const fail = useCallback(
     (error: unknown) => {
@@ -293,8 +295,14 @@ export function Machines() {
   );
 
   const load = useCallback(async () => {
-    // This one can take long, and the rows would be old by then.
-    void api.getReplicaStatus().then(setOwn, (error) => setOwn(getErrorMessage(error, t("common.error"))));
+    const turn = ++loads.current.started;
+    const show = (status: api.ReplicaStatus | string) => {
+      if (turn < loads.current.shown) return;
+      loads.current.shown = turn;
+      setOwn(status);
+    };
+    // This one can take long: the rows, or a later one, would be old by then.
+    void api.getReplicaStatus().then(show, (error) => show(getErrorMessage(error, t("common.error"))));
     const rows = await api.listReplicas();
     setReplicas(rows);
     setUnread(undefined);
@@ -327,7 +335,7 @@ export function Machines() {
     } catch (error) {
       const rows = await load().catch(() => []);
       // The row tells it already.
-      if (!rows.find((r) => r.name === name)?.last_error) fail(error);
+      if (!rows.find((r) => r.name === name && r.target === machine.target)?.last_error) fail(error);
     }
   };
 
@@ -338,6 +346,7 @@ export function Machines() {
       setPreview({ report: await api.syncReplica(replica, [], true), added: false });
     } catch (error) {
       fail(error);
+      void load().catch(() => {});
     } finally {
       setPreviewing(undefined);
     }
@@ -353,7 +362,7 @@ export function Machines() {
 
   const ago = (ms: number) => t("machines.synced", { time: formatRelativeTime(ms, i18n.language) });
   const source = typeof own === "string" ? own : own.source && t("machines.copyOf", { name: own.source.name });
-  const sourceName = typeof own === "string" ? t("machines.otherMachine") : (own.source?.name ?? "");
+  const leavingSource = typeof leaving === "object" ? leaving.source : undefined;
   const saved = typeof own !== "string" && own.saved_copies;
 
   return (
@@ -382,7 +391,7 @@ export function Machines() {
               {t("machines.gitPaused")}
             </p>
           </div>
-          <button type="button" disabled={!!previewing} onClick={() => setLeaving(true)} className={SMALL_BUTTON}>
+          <button type="button" disabled={!!previewing} onClick={() => setLeaving(own)} className={SMALL_BUTTON}>
             {t("machines.stop")}
           </button>
         </section>
@@ -527,15 +536,15 @@ export function Machines() {
         onConfirm={() => api.removeReplica(removing!).then(load).then(() => {}).catch(fail)}
       />
       <ConfirmDialog
-        open={leaving}
+        open={leaving !== undefined}
         title={t("machines.stop")}
-        message={t("machines.stopMessage", { name: sourceName })}
+        message={t("machines.stopMessage", { name: leavingSource?.name ?? t("machines.otherMachine") })}
         confirmLabel={t("machines.stop")}
         tone="warning"
-        onClose={() => setLeaving(false)}
+        onClose={() => setLeaving(undefined)}
         onConfirm={async () => {
           try {
-            const lost = await api.leaveSource();
+            const lost = await api.leaveSource(leavingSource?.id);
             if (lost) toast.warning(lost);
           } catch (error) {
             fail(error);
