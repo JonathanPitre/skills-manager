@@ -73,7 +73,7 @@ pub struct ScenarioMetaFile {
     pub sort_order: i32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioSkillMetaFile {
     pub schema_version: u32,
     pub scenario_id: String,
@@ -230,10 +230,19 @@ pub(crate) fn reindex_from_metadata_unlocked(store: &SkillStore) -> Result<()> {
         HashMap::new()
     });
 
+    let apply_stopped = super::replica::apply::work_dir().exists();
     for meta in skills {
         let skill_dir = skills_root.join(&meta.path);
         if !skill_dir.is_dir() {
-            store.delete_skill(&meta.skill_id)?;
+            match existing_by_id.get(&meta.skill_id) {
+                // The next apply puts the folder back. Without its row, the next
+                // metadata write would forget the skill.
+                Some(skill) if apply_stopped => store.upsert_skill(&SkillRecord {
+                    central_path: skill_dir.to_string_lossy().into_owned(),
+                    ..skill.clone()
+                })?,
+                _ => store.delete_skill(&meta.skill_id)?,
+            }
             continue;
         }
 
@@ -593,6 +602,24 @@ fn write_membership_file(member: &ScenarioSkillMetaFile) -> Result<()> {
     )
 }
 
+/// Adds the skill `to` to every preset that `from` is in.
+pub(crate) fn copy_memberships(from: &str, to: &str) -> Result<()> {
+    let members = read_membership_files()?;
+    let has = |preset: &str| {
+        let mut own = members.iter().filter(|m| m.skill_id == to);
+        own.any(|m| m.scenario_id == preset)
+    };
+    for member in members.iter().filter(|m| m.skill_id == from) {
+        if !has(&member.scenario_id) {
+            write_membership_file(&ScenarioSkillMetaFile {
+                skill_id: to.to_string(),
+                ..member.clone()
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn read_skill_files() -> Result<Vec<SkillMetaFile>> {
     read_json_files(metadata_dir().join("skills"))
 }
@@ -693,7 +720,7 @@ fn ensure_unique_path_keys(skills: &[SkillMetaFile]) -> Result<()> {
     Ok(())
 }
 
-fn relative_skill_path(central_path: &str) -> Result<String> {
+pub(crate) fn relative_skill_path(central_path: &str) -> Result<String> {
     let root = central_repo::skills_dir();
     let path = PathBuf::from(central_path);
     let relative = path
@@ -720,7 +747,7 @@ pub(crate) fn path_key(path: &str) -> String {
         .join("/")
 }
 
-fn sorted_tags(tags: &[String]) -> Vec<String> {
+pub(crate) fn sorted_tags(tags: &[String]) -> Vec<String> {
     tags.iter()
         .map(|tag| tag.trim())
         .filter(|tag| !tag.is_empty())
@@ -765,7 +792,7 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn sync_parent_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_parent_dir(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
