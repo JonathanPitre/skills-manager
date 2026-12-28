@@ -49,7 +49,6 @@ pub struct SyncReport {
     pub name: String,
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
     /// The sync was done, but the list of replicas does not tell.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     #[serde(flatten)]
     pub report: ApplyReport,
@@ -139,20 +138,27 @@ pub fn sync(
     replace: ReplaceChoice,
     dry_run: bool,
 ) -> Result<SyncReport> {
+    let replica = list(store)?.into_iter().find(|r| r.name == name);
+    let replica = replica.with_context(|| unknown(name))?;
+    let same = |r: &Replica| {
+        (&r.name, &r.target, &r.cli) == (&replica.name, &replica.target, &replica.cli)
+    };
     let lock; // Until the end: two at once could leave the older package applied last.
     if !dry_run {
         lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
         lock.lock_exclusive()?;
+        // That can take long, and the choice to replace is for one machine.
+        ensure!(
+            list(store)?.iter().any(same),
+            "'{name}' was removed or changed while this sync waited"
+        );
     }
-    let replica = list(store)?.into_iter().find(|r| r.name == name);
-    let replica = replica.with_context(|| unknown(name))?;
     let mut done =
         ask_status(&replica).and_then(|status| send(store, &replica, &status, replace, dry_run));
     if !dry_run {
-        let same = |r: &&mut Replica| r.name == name && r.target == replica.target;
         let noted = update(store, |replicas| {
             // It may have been removed meanwhile.
-            if let Some(replica) = replicas.iter_mut().find(same) {
+            if let Some(replica) = replicas.iter_mut().find(|r| same(r)) {
                 replica.note(&done);
             }
             Ok(())
@@ -384,8 +390,8 @@ fn ssh_command(options: &[&str]) -> Command {
         "ServerAliveInterval=15",
         "ServerAliveCountMax=4",
         "RemoteCommand=none",
-        // One left in the background could keep the output open.
-        "ControlMaster=no",
+        // A shared connection can be dead, and these limits do not apply to it.
+        "ControlPath=none",
     ];
     for option in always.iter().chain(options) {
         cmd.args(["-o", option]);
