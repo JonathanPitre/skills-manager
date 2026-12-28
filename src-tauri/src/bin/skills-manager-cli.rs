@@ -129,7 +129,8 @@ enum ReplicasCommand {
     List,
     /// Make a replica the same as this library
     ///
-    /// Sends only the skills that differ. Result: `name`, `skipped_links`, and
+    /// Sends only the skills that differ. Result: `name`, `skipped_links`,
+    /// `warning` (null, or why `replicas list` does not show this sync), and
     /// the fields of `replica apply` there. If `failed` is not empty the exit
     /// code is 1, and the other items stay applied.
     Sync {

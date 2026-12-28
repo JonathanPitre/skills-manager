@@ -188,16 +188,22 @@ impl Replica {
 }
 
 fn ask_status(replica: &Replica) -> Result<ReplicaStatus> {
-    let status: serde_json::Value = run(replica, "replica status --files", None)?;
-    // First: another protocol can have another status.
-    let protocol = &status["protocol"];
+    /// Another protocol can have another status.
+    #[derive(Deserialize)]
+    struct AnyStatus {
+        protocol: u32,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, serde_json::Value>,
+    }
+    let AnyStatus { protocol, mut rest } = run(replica, "replica status --files", None)?;
     ensure!(
-        *protocol == PROTOCOL,
+        protocol == PROTOCOL,
         "Skills Manager on {} uses sync protocol {protocol}, but this one uses {PROTOCOL}; \
          install the same version on both",
         replica.target
     );
-    serde_json::from_value(status).context("cannot read the replica's status")
+    rest.insert("protocol".into(), protocol.into());
+    serde_json::from_value(rest.into()).context("cannot read the replica's status")
 }
 
 fn find_cli(replica: &mut Replica) -> Result<ReplicaStatus> {
@@ -254,11 +260,14 @@ impl std::error::Error for NoAnswer {}
 fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>) -> Result<T> {
     let command = format!("{} --json {args}", replica.cli);
     let out = ssh(&replica.target, &command, stdin)?;
+    let unsure = match args {
+        "replica apply -" => ". It may have finished; sync again",
+        _ => "",
+    };
     if refused(&out) {
-        // The status came first, so this machine did answer.
         ensure!(
             stdin.is_none(),
-            "lost the connection to {}: {}. It may have finished; sync again",
+            "lost the connection to {}: {}{unsure}",
             replica.target,
             reason(&out)
         );
@@ -281,6 +290,12 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
             replica.target
         ),
         Some(refusal) => bail!("{}: {}", replica.target, refusal.message),
+        // The status came first, so the CLI does run there.
+        None if stdin.is_some() => bail!(
+            "Skills Manager on {} stopped: {}{unsure}",
+            replica.target,
+            reason(&out)
+        ),
         None => bail!(NoAnswer(format!(
             "`{}` does not run on {} ({}); install it there: {INSTALL}, or give its place with --cli",
             replica.cli,
@@ -294,7 +309,10 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
 fn last_json<T: DeserializeOwned>(output: &[u8]) -> Option<T> {
     let output = String::from_utf8_lossy(output);
     let mut lines = output.lines().rev();
-    lines.find_map(|line| serde_json::from_str(&line[line.find('{')?..]).ok())
+    lines.find_map(|line| {
+        let mut starts = line.match_indices('{');
+        starts.find_map(|(at, _)| serde_json::from_str(&line[at..]).ok())
+    })
 }
 
 fn refused(out: &Output) -> bool {
@@ -303,7 +321,10 @@ fn refused(out: &Output) -> bool {
 
 fn reason(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
-    stderr.trim().trim_end_matches('.').to_string()
+    match stderr.trim().trim_end_matches('.') {
+        "" => out.status.to_string(),
+        text => text.to_string(),
+    }
 }
 
 fn unreachable(target: &str, out: &Output) -> String {
@@ -363,6 +384,8 @@ fn ssh_command(options: &[&str]) -> Command {
         "ServerAliveInterval=15",
         "ServerAliveCountMax=4",
         "RemoteCommand=none",
+        // One left in the background could keep the output open.
+        "ControlMaster=no",
     ];
     for option in always.iter().chain(options) {
         cmd.args(["-o", option]);

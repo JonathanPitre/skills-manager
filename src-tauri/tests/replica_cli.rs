@@ -113,14 +113,16 @@ fn a_library_is_synced_over_ssh() {
         r#"#!/bin/sh
 while [ $# -gt 2 ]; do shift; done
 [ "$1" = me@down ] && {{ echo "No route to host" >&2; exit 255; }}
-printf 'Welcome to %s ' "$1"
+printf 'Welcome to {{%s}} ' "$1"
 export HOME='{}'
 case "$2" in
   *"apply -"*)
     [ -f "$HOME/hook" ] && . "$HOME/hook"
-    tee '{}' | PATH=/none /bin/sh -c "$2"
-    [ ! -f "$HOME/lost" ] || exit 255 ;;
-  *) PATH=/none exec /bin/sh -c "$2" ;;
+    [ -f "$HOME/lost" ] && {{ PATH=/none /bin/sh -c "$2" >/dev/null; exit "$(cat "$HOME/lost")"; }}
+    tee '{}' | PATH=/none /bin/sh -c "$2" ;;
+  *)
+    PATH=/none /bin/sh -c "$2"
+    code=$?; echo '{{}}'; exit $code ;;
 esac
 "#,
         vps.display(),
@@ -231,10 +233,15 @@ esac
     assert!(changed.contains("changed during the sync"), "{changed}");
     std::fs::remove_file(vps.join("hook")).unwrap();
 
-    // The connection is lost after the package arrived.
-    std::fs::write(vps.join("lost"), "").unwrap();
-    let lost = message(&cli(&source, &["replicas", "sync", "vps"]));
-    assert!(lost.contains("may have finished"), "{lost}");
+    // The connection or the CLI is lost after the package arrived.
+    for code in ["255", "137"] {
+        std::fs::write(vps.join("lost"), code).unwrap();
+        let lost = message(&cli(&source, &["replicas", "sync", "vps"]));
+        assert!(lost.contains("may have finished"), "{lost}");
+        let preview = message(&cli(&source, &["replicas", "sync", "vps", "--dry-run"]));
+        assert!(!preview.contains("finished"), "{preview}");
+        assert!(!preview.contains("install"), "{preview}");
+    }
     let status = ok(&vps, &["replica", "status"]);
     assert_eq!(status["edited"], serde_json::json!([]));
 
