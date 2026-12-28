@@ -138,7 +138,8 @@ fn is_edited(root: &Path, rows: &SkillRows, record: &ReceivedSkill) -> Result<bo
 /// Makes this library no replica any more. Skills, presets, agent folders and
 /// saved copies stay, apart from what a stopped apply left to finish. Returns
 /// the agent folder that could not be put back. With `source`, a library that
-/// became a copy of another one since is left alone.
+/// became a copy of another one since is left alone. An empty `source` stands
+/// for an unknown one: then only a library whose status cannot be read leaves.
 pub fn leave(store: &SkillStore, source: Option<&str>) -> Result<Option<Failure>> {
     sync_metadata::with_repo_lock("leave replica", || {
         // Not `current`: a damaged state file must not pause Git for good.
@@ -146,10 +147,14 @@ pub fn leave(store: &SkillStore, source: Option<&str>) -> Result<Option<Failure>
             exists(&dir().join("state.json"))?,
             "this library is not a replica"
         );
-        if let (Some(source), Ok(Some(now))) = (source, current()) {
-            let now = now.source;
+        let now = match source {
+            None => None,
+            Some("") => status(store, false).ok().and_then(|status| status.source),
+            Some(_) => current().ok().flatten().map(|state| state.source),
+        };
+        if let Some(now) = now {
             ensure!(
-                now.id == source,
+                source == Some(now.id.as_str()),
                 "this library is a copy of {} now",
                 now.name
             );
@@ -318,16 +323,18 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_state_file_does_not_keep_a_replica() {
-        let pair = Pair::new();
-        sync_one_skill(&pair);
-        pair.on("replica", |store| {
-            let err = leave(store, Some("")).err().unwrap();
-            assert!(err.to_string().contains("is a copy of"), "{err:#}");
-            write(&dir(), "state.json", "{");
-            leave(store, Some("")).unwrap();
-            assert!(!is_replica());
-        });
+    fn a_damaged_file_does_not_keep_a_replica() {
+        for damage in ["state.json", "skills/damaged.json"] {
+            let pair = Pair::new();
+            sync_one_skill(&pair);
+            pair.on("replica", |store| {
+                let err = leave(store, Some("")).err().unwrap();
+                assert!(err.to_string().contains("is a copy of"), "{err:#}");
+                write(&dir(), damage, "{");
+                leave(store, Some("")).unwrap();
+                assert!(!is_replica());
+            });
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
       // The command palette can be open on top.
       if (document.activeElement !== document.body && !box.current!.contains(document.activeElement)) return;
       if (e.key === "Tab") {
-        const fields = [...box.current!.querySelectorAll<HTMLElement>(":is(button, input):enabled")];
+        const fields = [...box.current!.querySelectorAll<HTMLElement>(":is(button, input, [tabindex]):not(:disabled)")];
         const at = fields.findIndex((field) => field === document.activeElement);
         if (at !== -1 && at !== (e.shiftKey ? 0 : fields.length - 1)) return;
         e.preventDefault();
@@ -241,7 +241,11 @@ function PreviewDialog({
 
   return (
     <Dialog title={t("machines.previewTitle", { name })} onClose={onClose}>
-      <dl className="app-panel min-h-0 divide-y divide-border-subtle overflow-y-auto text-[13px]">
+      {/* In the tab order, so that the keyboard can scroll it. */}
+      <dl
+        tabIndex={0}
+        className="app-panel min-h-0 divide-y divide-border-subtle overflow-y-auto text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent"
+      >
         {rows.map((row) => (
           <div key={row.key} className="px-3 py-2.5">
             <dt className={cn("font-medium text-primary", row.note && "text-amber-700 dark:text-amber-300")}>

@@ -186,7 +186,7 @@ pub async fn leave_source(
 ) -> Result<Option<String>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Asked without a source: only a state file that is still damaged may go.
+        // Empty when the page could not read the source.
         let source = source.unwrap_or_default();
         let lost = state::leave(&store, Some(&source)).map_err(failed)?;
         Ok(lost.map(|lost| format!("{}: {}", lost.name, lost.message)))
