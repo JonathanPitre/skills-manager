@@ -131,9 +131,10 @@ enum ReplicasCommand {
     /// Make a replica the same as this library
     ///
     /// Sends only the skills that differ. Result: `name`, `skipped_links`,
-    /// `differing` and `left_out` (as in `replicas list`), `warning` (null, or why `replicas list` does not show this sync), and
-    /// the fields of `replica apply` there. If `failed` is not empty the exit
-    /// code is 1, and the other items stay applied.
+    /// `differing` and `left_out` (as in `replicas list`), `warning` (null, or
+    /// why `replicas list` does not show this sync), and the fields of
+    /// `replica apply` there. If `failed` is not empty the exit code is 1, and
+    /// the other items stay applied.
     Sync {
         name: String,
         /// Report what would happen and change nothing

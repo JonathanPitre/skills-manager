@@ -93,7 +93,7 @@
     "same": "相同 {{count}} 個",
     "keptUntil": "在你取代之前，那邊的版本保持不變。",
     "removed": "移除 {{count}} 個",
-    "notCopied": "{{count}} 個無法複製",
+    "leftOut": "{{count}} 個未同步",
     "skippedLinks": "略過 {{count}} 個連結",
     "agentsSkipped": "那邊未安裝的 Agent",
     "gitWillPause": "{{name}} 上的 Git 同步將暫停。",

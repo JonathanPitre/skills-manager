@@ -93,7 +93,7 @@
     "same": "{{count}}개 동일",
     "keptUntil": "교체하기 전까지 그곳에 그대로 둡니다.",
     "removed": "{{count}}개 제거",
-    "notCopied": "{{count}}개 복사 불가",
+    "leftOut": "{{count}}개 동기화 안 됨",
     "skippedLinks": "링크 {{count}}개 건너뜀",
     "agentsSkipped": "그곳에 설치되지 않은 에이전트",
     "gitWillPause": "{{name}}의 Git 동기화가 일시 중지됩니다.",

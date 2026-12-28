@@ -93,7 +93,7 @@
     "same": "Iguales: {{count}}",
     "keptUntil": "Se quedan como están allí hasta que los reemplaces.",
     "removed": "Se eliminan: {{count}}",
-    "notCopied": "No se pueden copiar: {{count}}",
+    "leftOut": "Sin sincronizar: {{count}}",
     "skippedLinks": "Enlaces omitidos: {{count}}",
     "agentsSkipped": "Agentes no instalados allí",
     "gitWillPause": "La sincronización con Git se pausará en {{name}}.",

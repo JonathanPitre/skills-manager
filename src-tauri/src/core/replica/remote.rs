@@ -354,6 +354,8 @@ fn refused(out: &Output) -> bool {
 fn reason(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     match stderr.trim().trim_end_matches('.') {
+        // `LogLevel=ERROR` keeps ssh quiet about a timeout.
+        "" if refused(out) => "it stopped answering".to_string(),
         "" => out.status.to_string(),
         text => text.to_string(),
     }

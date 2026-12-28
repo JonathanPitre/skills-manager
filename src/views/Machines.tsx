@@ -34,6 +34,8 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // The command palette can be open on top.
+      if (document.activeElement !== document.body && !box.current!.contains(document.activeElement)) return;
       if (e.key === "Tab") {
         const fields = [...box.current!.querySelectorAll<HTMLElement>(":is(button, input):enabled")];
         const at = fields.findIndex((field) => field === document.activeElement);
@@ -231,7 +233,7 @@ function PreviewDialog({
     { key: "same", names: names("adopt", "unchanged") },
     { key: "different", names: differing, note: t("machines.keptUntil") },
     { key: "removed", names: names("delete") },
-    { key: "notCopied", names: preview.left_out },
+    { key: "leftOut", names: preview.left_out },
     { key: "skippedLinks", names: preview.skipped_links },
     { key: "agentsSkipped", names: [...new Set(agents)] },
   ].filter((row) => row.names.length > 0);
@@ -271,6 +273,8 @@ function PreviewDialog({
 export function Machines() {
   const { t, i18n } = useTranslation();
   const [replicas, setReplicas] = useState<api.Replica[]>();
+  /** Why the list cannot be read. */
+  const [unread, setUnread] = useState<string>();
   /** What this library is a copy of. A string is why that cannot be read. */
   const [own, setOwn] = useState<api.ReplicaStatus | string>();
   const [adding, setAdding] = useState(false);
@@ -293,6 +297,7 @@ export function Machines() {
       api.getReplicaStatus().then(setOwn, (error) => setOwn(getErrorMessage(error, t("common.error")))),
     ]);
     setReplicas(rows);
+    setUnread(undefined);
     return rows;
   }, [t]);
 
@@ -300,17 +305,17 @@ export function Machines() {
     const reload = () =>
       void load().catch((error) => {
         setReplicas((rows) => rows ?? []);
-        fail(error);
+        setUnread(getErrorMessage(error, t("common.error")));
       });
     reload();
     const events = ["replicas-changed", "app-files-changed"].map((event) => listen(event, reload));
     // A sync into this library that changes no files sends no event. "x ago" grows too.
-    const tick = setInterval(() => void load().catch(() => {}), 60_000);
+    const tick = setInterval(reload, 60_000);
     return () => {
       clearInterval(tick);
       events.forEach((event) => void event.then((stop) => stop(), () => {}));
     };
-  }, [load, fail]);
+  }, [load, t]);
 
   const sync = async (name: string, replace: string[] = []) => {
     setReplicas((rows) => rows?.map((r) => (r.name === name ? { ...r, syncing: true } : r)));
@@ -376,7 +381,7 @@ export function Machines() {
               {t("machines.gitPaused")}
             </p>
           </div>
-          <button type="button" onClick={() => setLeaving(true)} className={SMALL_BUTTON}>
+          <button type="button" disabled={!!previewing} onClick={() => setLeaving(true)} className={SMALL_BUTTON}>
             {t("machines.stop")}
           </button>
         </section>
@@ -391,6 +396,8 @@ export function Machines() {
           </button>
         </section>
       )}
+
+      {unread && <Problem message={unread} />}
 
       {replicas.length > 0 ? (
         <ul className="app-panel divide-y divide-border-subtle">
@@ -432,7 +439,7 @@ export function Machines() {
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !!previewing}
                     onClick={() => setRemoving(r.name)}
                     aria-label={`${t("machines.remove")}: ${r.name}`}
                     title={t("machines.remove")}
@@ -444,7 +451,7 @@ export function Machines() {
                 {r.last_error && <Problem message={r.last_error} />}
                 {r.left_out.length > 0 && (
                   <p className="text-amber-700 [overflow-wrap:anywhere] dark:text-amber-300">
-                    {t("machines.notCopied", { count: r.left_out.length })}: {r.left_out.join(", ")}
+                    {t("machines.leftOut", { count: r.left_out.length })}: {r.left_out.join(", ")}
                   </p>
                 )}
                 {r.differing.length > 0 && (
@@ -480,7 +487,8 @@ export function Machines() {
           })}
         </ul>
       ) : (
-        !source && (
+        !source &&
+        !unread && (
           <div className="flex min-h-[260px] flex-col items-center justify-center gap-4 text-[14px] text-muted">
             <Monitor className="h-12 w-12 text-faint" />
             {t("machines.empty")}

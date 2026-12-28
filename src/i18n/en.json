@@ -93,7 +93,7 @@
     "same": "{{count}} the same",
     "keptUntil": "Kept as they are there until you replace them.",
     "removed": "{{count}} removed",
-    "notCopied": "{{count}} can't be copied",
+    "leftOut": "{{count}} not synced",
     "skippedLinks": "{{count}} links skipped",
     "agentsSkipped": "Agents not installed there",
     "gitWillPause": "Git sync on {{name}} will pause.",
