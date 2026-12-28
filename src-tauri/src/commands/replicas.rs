@@ -46,6 +46,8 @@ impl Drop for Syncing {
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
 /// A change is sent when nothing else has changed for this long.
 const SETTLED_MS: i64 = 8_000;
+/// The wait when this side cannot read its list or note a sync.
+const AFTER_PROBLEM: Duration = Duration::from_secs(60);
 
 /// Keeps the machines that were synced before the same as this library.
 pub fn start_auto_sync(app: AppHandle, store: Arc<SkillStore>) {
@@ -55,11 +57,16 @@ pub fn start_auto_sync(app: AppHandle, store: Arc<SkillStore>) {
             tokio::time::sleep(POLL_INTERVAL).await;
             let (app, store, last) = (app.clone(), store.clone(), seen.clone());
             let round = tauri::async_runtime::spawn_blocking(move || auto_sync(&app, &store, last));
-            match round.await {
-                Ok(Ok(now)) => seen = now,
-                Ok(Err(err)) => log::warn!("automatic sync: {err:#}"),
-                Err(err) => log::warn!("automatic sync: {err}"),
-            }
+            let problem = match round.await {
+                Ok(Ok(now)) => {
+                    seen = now;
+                    continue;
+                }
+                Ok(Err(err)) => format!("{err:#}"),
+                Err(err) => err.to_string(),
+            };
+            log::warn!("automatic sync: {problem}");
+            tokio::time::sleep(AFTER_PROBLEM).await;
         }
     });
 }
@@ -77,22 +84,36 @@ fn auto_sync(
     if library != seen.0 {
         return Ok((library, now));
     }
-    let mut due = remote::list(store)?;
-    due.retain(|replica| replica.is_due(&library, now));
-    if due.is_empty()
+    let due = || -> anyhow::Result<Vec<Replica>> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut replicas = remote::list(store)?;
+        replicas.retain(|replica| replica.is_due(&library, now));
+        Ok(replicas)
+    };
+    let machines = due()?;
+    if machines.is_empty()
         || (0..SETTLED_MS).contains(&(now - seen.1))
         // Something is changing the library now, and a sync could fail on it.
         || RepoLock::acquire("automatic sync").is_err()
     {
         return Ok(seen);
     }
-    for replica in due {
-        let Ok(_syncing) = Syncing::start(app.clone(), replica.name.clone()) else {
+    for Replica { name, target, .. } in machines {
+        // The one before can take long. This one may have been synced, or
+        // removed and added again, since.
+        if !due()?.iter().any(|r| r.name == name && r.target == target) {
+            continue;
+        }
+        let Ok(_syncing) = Syncing::start(app.clone(), name.clone()) else {
             continue;
         };
-        let (name, target) = (&replica.name, Some(replica.target.as_str()));
-        if let Err(err) = remote::sync(store, name, target, ReplaceChoice::default(), false) {
-            log::info!("automatic sync: {name}: {err:#}");
+        match remote::sync(store, &name, Some(&target), ReplaceChoice::default(), false) {
+            Ok(done) => {
+                if let Some(warning) = done.warning {
+                    anyhow::bail!("{name}: {warning}");
+                }
+            }
+            Err(err) => log::info!("automatic sync: {name}: {err:#}"),
         }
     }
     Ok(seen)

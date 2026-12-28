@@ -126,7 +126,9 @@ enum ReplicasCommand {
     /// Result: an array of `name`, `target`, `cli`, `last_synced_at` (Unix ms,
     /// null before the first sync), `last_error` (null if the last sync went
     /// well), `differing` (names left alone there, which --replace overwrites),
-    /// `left_out` (what else was not synced: `skill`, or `skill (agent)`).
+    /// `left_out` (what else was not synced: `skill`, or `skill (agent)`),
+    /// `sent` (a hash of the library that machine has), `tried_at` (Unix ms) and
+    /// `failures` (failed syncs in a row).
     List,
     /// Make a replica the same as this library
     ///

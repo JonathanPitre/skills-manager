@@ -45,7 +45,7 @@ pub struct Replica {
     /// What else that sync left out: `<skill>`, or `<skill> (<agent>)`.
     #[serde(default)]
     pub left_out: Vec<String>,
-    /// The library's [`fingerprint`] at the last sync, if nothing failed.
+    /// The library's [`fingerprint`] at the last sync, if that reached the machine.
     #[serde(default)]
     pub sent: Option<String>,
     #[serde(default)]
@@ -210,13 +210,18 @@ pub fn library_to_sync(store: &SkillStore) -> Result<Option<String>> {
 
 impl Replica {
     /// Whether it should get `library` without being asked. The first sync is
-    /// the user's, and after a failure the next try waits 1 to 16 minutes.
+    /// the user's. What failed is tried again after 1 to 16 minutes, but a
+    /// machine that answered gets a new change at once.
     pub fn is_due(&self, library: &str, now: i64) -> bool {
         let wait = 30_000 << self.failures.min(5);
         let tried = now - self.tried_at.unwrap_or_default();
+        let waited = !(0..wait).contains(&tried);
         self.last_synced_at.is_some()
-            && self.sent.as_deref() != Some(library)
-            && (self.failures == 0 || !(0..wait).contains(&tried))
+            && match self.sent.as_deref() {
+                Some(sent) if sent == library => self.failures > 0 && waited,
+                Some(_) => true,
+                None => self.failures == 0 || waited,
+            }
     }
 
     fn note(&mut self, done: &Result<SyncReport>, sent: Option<String>) {
@@ -237,7 +242,7 @@ impl Replica {
         };
         let failed = self.last_error.is_some();
         self.failures = if failed { self.failures + 1 } else { 0 };
-        self.sent = sent.filter(|_| !failed);
+        self.sent = sent.filter(|_| done.is_ok());
     }
 }
 
@@ -619,5 +624,12 @@ mod tests {
         }
         // What a failed sync left there is unknown.
         assert_eq!(replica.sent, None);
+
+        // One skill failed there: that waits, a new change does not.
+        replica.sent = Some("b".into());
+        let tried = replica.tried_at.unwrap();
+        assert!(!replica.is_due("b", tried));
+        assert!(replica.is_due("b", tried + 16 * minute));
+        assert!(replica.is_due("c", tried));
     }
 }
