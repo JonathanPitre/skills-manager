@@ -178,9 +178,13 @@ pub fn sync(
     if !dry_run {
         lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
         lock.lock_exclusive()?;
-        // That can take long, and the choice to replace is for one machine.
+        // That can take long, and the choice to replace is for one machine. One
+        // that was added again waits for its own first sync.
+        let first = replica.last_synced_at.is_none();
         ensure!(
-            list(store)?.iter().any(same),
+            list(store)?
+                .iter()
+                .any(|r| same(r) && (first || r.last_synced_at.is_some())),
             "'{name}' was removed or changed while this sync waited"
         );
     }

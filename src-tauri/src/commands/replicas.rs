@@ -90,6 +90,9 @@ fn auto_sync(
         replicas.retain(|replica| replica.is_due(&library, now));
         Ok(replicas)
     };
+    let is_still_due = |name: &str, target: &str| -> anyhow::Result<bool> {
+        Ok(due()?.iter().any(|r| r.name == name && r.target == target))
+    };
     let machines = due()?;
     if machines.is_empty()
         || (0..SETTLED_MS).contains(&(now - seen.1))
@@ -101,7 +104,7 @@ fn auto_sync(
     for Replica { name, target, .. } in machines {
         // The one before can take long. This one may have been synced, or
         // removed and added again, since.
-        if !due()?.iter().any(|r| r.name == name && r.target == target) {
+        if !is_still_due(&name, &target)? {
             continue;
         }
         let Ok(_syncing) = Syncing::start(app.clone(), name.clone()) else {
@@ -113,7 +116,14 @@ fn auto_sync(
                     anyhow::bail!("{name}: {warning}");
                 }
             }
-            Err(err) => log::info!("automatic sync: {name}: {err:#}"),
+            Err(err) => {
+                log::info!("automatic sync: {name}: {err:#}");
+                // After a failure that was noted, it has to wait.
+                anyhow::ensure!(
+                    !is_still_due(&name, &target)?,
+                    "{name}: cannot note this sync"
+                );
+            }
         }
     }
     Ok(seen)
