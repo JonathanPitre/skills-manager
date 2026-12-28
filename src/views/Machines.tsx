@@ -259,10 +259,10 @@ function PreviewDialog({
         <p className="text-[13px] text-tertiary">{t("machines.gitWillPause", { name })}</p>
       )}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onClose} className={SMALL_BUTTON}>
+        <button type="button" autoFocus onClick={onClose} className={SMALL_BUTTON}>
           {t("common.cancel")}
         </button>
-        <button type="button" autoFocus onClick={onSync} className="app-button-primary px-3 py-1.5">
+        <button type="button" onClick={onSync} className="app-button-primary px-3 py-1.5">
           {t("machines.previewSync")}
         </button>
       </div>
