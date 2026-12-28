@@ -113,10 +113,13 @@ fn a_library_is_synced_over_ssh() {
         r#"#!/bin/sh
 while [ $# -gt 2 ]; do shift; done
 [ "$1" = me@down ] && {{ echo "No route to host" >&2; exit 255; }}
-echo "Welcome to $1"
+printf 'Welcome to %s ' "$1"
 export HOME='{}'
 case "$2" in
-  *"apply -"*) tee '{}' | PATH=/none /bin/sh -c "$2" ;;
+  *"apply -"*)
+    [ -f "$HOME/hook" ] && . "$HOME/hook"
+    tee '{}' | PATH=/none /bin/sh -c "$2"
+    [ ! -f "$HOME/lost" ] || exit 255 ;;
   *) PATH=/none exec /bin/sh -c "$2" ;;
 esac
 "#,
@@ -172,6 +175,9 @@ esac
     );
     let old = message(&add("me@vps"));
     assert!(old.contains("too old"), "{old}");
+    write_program(&place, "#!/bin/sh\necho '{\"protocol\":99}'\n");
+    let newer = message(&add("me@vps"));
+    assert!(newer.contains("same version on both"), "{newer}");
     assert_eq!(ok(&source, &["replicas", "list"]), serde_json::json!([]));
     std::fs::remove_file(&place).unwrap();
     std::os::unix::fs::symlink(program, &place).unwrap();
@@ -216,6 +222,21 @@ esac
     assert_eq!(listed[0]["last_error"], refused.as_str());
     ok(&source, &["replicas", "sync", "vps"]);
     assert!(ok(&source, &["replicas", "list"])[0]["last_error"].is_null());
+
+    // A file changes after the source asked.
+    let mark = "chmod +x \"$HOME/.skills-manager/skills/one/SKILL.md\"\n";
+    std::fs::write(vps.join("hook"), mark).unwrap();
+    message(&cli(&source, &["replicas", "sync", "vps"]));
+    let changed = ok(&source, &["replicas", "list"])[0]["last_error"].to_string();
+    assert!(changed.contains("changed during the sync"), "{changed}");
+    std::fs::remove_file(vps.join("hook")).unwrap();
+
+    // The connection is lost after the package arrived.
+    std::fs::write(vps.join("lost"), "").unwrap();
+    let lost = message(&cli(&source, &["replicas", "sync", "vps"]));
+    assert!(lost.contains("may have finished"), "{lost}");
+    let status = ok(&vps, &["replica", "status"]);
+    assert_eq!(status["edited"], serde_json::json!([]));
 
     ok(&source, &["replicas", "remove", "vps"]);
     assert_eq!(ok(&source, &["replicas", "list"]), serde_json::json!([]));

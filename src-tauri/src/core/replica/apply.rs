@@ -549,7 +549,7 @@ impl Run<'_> {
             }
             let copied = fs::copy(from, &to);
             ensure!(
-                sent || (copied.is_ok() && file_entry(&to)?.sha256 == file.sha256),
+                sent || (copied.is_ok() && file_entry(&to)?.same(file)),
                 "{relative} changed during the sync; sync again"
             );
             copied.with_context(|| format!("cannot write {relative}"))?;

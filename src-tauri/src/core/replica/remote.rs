@@ -27,7 +27,7 @@ const PLACES: [&str; 4] = [
     "skills-manager-cli",
     "~/.local/bin/skills-manager-cli",
     "~/.skills-manager/bin/skills-manager-cli",
-    r"%USERPROFILE%\.skills-manager\bin\skills-manager-cli",
+    r#""%USERPROFILE%\.skills-manager\bin\skills-manager-cli""#,
 ];
 const INSTALL: &str = "https://github.com/xingkongliang/skills-manager#cli";
 
@@ -48,6 +48,9 @@ pub struct Replica {
 pub struct SyncReport {
     pub name: String,
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
+    /// The sync was done, but the list of replicas does not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(flatten)]
     pub report: ApplyReport,
 }
@@ -136,23 +139,27 @@ pub fn sync(
     replace: ReplaceChoice,
     dry_run: bool,
 ) -> Result<SyncReport> {
-    let lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
+    let lock; // Until the end: two at once could leave the older package applied last.
     if !dry_run {
-        // Two at once could leave the older package applied last.
+        lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
         lock.lock_exclusive()?;
     }
     let replica = list(store)?.into_iter().find(|r| r.name == name);
     let replica = replica.with_context(|| unknown(name))?;
-    let done =
+    let mut done =
         ask_status(&replica).and_then(|status| send(store, &replica, &status, replace, dry_run));
     if !dry_run {
-        update(store, |replicas| {
+        let same = |r: &&mut Replica| r.name == name && r.target == replica.target;
+        let noted = update(store, |replicas| {
             // It may have been removed meanwhile.
-            if let Some(replica) = replicas.iter_mut().find(|r| r.name == name) {
+            if let Some(replica) = replicas.iter_mut().find(same) {
                 replica.note(&done);
             }
             Ok(())
-        })?;
+        });
+        if let (Err(err), Ok(done)) = (noted, &mut done) {
+            done.warning = Some(format!("cannot note this sync: {err:#}"));
+        }
     }
     done
 }
@@ -181,15 +188,16 @@ impl Replica {
 }
 
 fn ask_status(replica: &Replica) -> Result<ReplicaStatus> {
-    let status: ReplicaStatus = run(replica, "replica status --files", None)?;
+    let status: serde_json::Value = run(replica, "replica status --files", None)?;
+    // First: another protocol can have another status.
+    let protocol = &status["protocol"];
     ensure!(
-        status.protocol == PROTOCOL,
-        "Skills Manager on {} uses sync protocol {}, but this one uses {PROTOCOL}; \
+        *protocol == PROTOCOL,
+        "Skills Manager on {} uses sync protocol {protocol}, but this one uses {PROTOCOL}; \
          install the same version on both",
-        replica.target,
-        status.protocol
+        replica.target
     );
-    Ok(status)
+    serde_json::from_value(status).context("cannot read the replica's status")
 }
 
 fn find_cli(replica: &mut Replica) -> Result<ReplicaStatus> {
@@ -224,6 +232,7 @@ fn send(
     Ok(SyncReport {
         name: replica.name.clone(),
         skipped_links: packed.skipped_links,
+        warning: None,
         report: run(replica, command, Some(&package))?,
     })
 }
@@ -245,13 +254,18 @@ impl std::error::Error for NoAnswer {}
 fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>) -> Result<T> {
     let command = format!("{} --json {args}", replica.cli);
     let out = ssh(&replica.target, &command, stdin)?;
-    if out.status.code() == Some(255) {
+    if refused(&out) {
+        // The status came first, so this machine did answer.
+        ensure!(
+            stdin.is_none(),
+            "lost the connection to {}: {}. It may have finished; sync again",
+            replica.target,
+            reason(&out)
+        );
         bail!(unreachable(&replica.target, &out));
     }
-    // A login script can print too. A sync with failed items has a report.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut answers = stdout.lines().rev();
-    if let Some(answer) = answers.find_map(|line| serde_json::from_str(line).ok()) {
+    // A sync with failed items has a report too.
+    if let Some(answer) = last_json(&out.stdout) {
         return Ok(answer);
     }
 
@@ -260,10 +274,7 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
         code: String,
         message: String,
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut lines = stderr.lines().rev();
-    let refusal: Option<Refusal> = lines.find_map(|line| serde_json::from_str(line).ok());
-    match refusal {
+    match last_json::<Refusal>(&out.stderr) {
         // It does not know the command, or not all of it.
         Some(refusal) if refusal.code == "INVALID_ARGUMENT" => bail!(
             "Skills Manager on {} is too old to sync; update it: {INSTALL}",
@@ -274,38 +285,54 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
             "`{}` does not run on {} ({}); install it there: {INSTALL}, or give its place with --cli",
             replica.cli,
             replica.target,
-            stderr.trim()
+            reason(&out)
         ))),
     }
 }
 
-fn unreachable(target: &str, out: &Output) -> String {
+/// A login script can print too, even on the same line.
+fn last_json<T: DeserializeOwned>(output: &[u8]) -> Option<T> {
+    let output = String::from_utf8_lossy(output);
+    let mut lines = output.lines().rev();
+    lines.find_map(|line| serde_json::from_str(&line[line.find('{')?..]).ok())
+}
+
+fn refused(out: &Output) -> bool {
+    out.status.code() == Some(255)
+}
+
+fn reason(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let reason = stderr.trim().trim_end_matches('.');
-    format!("cannot connect to {target}: {reason}")
+    stderr.trim().trim_end_matches('.').to_string()
+}
+
+fn unreachable(target: &str, out: &Output) -> String {
+    format!("cannot connect to {target}: {}", reason(out))
 }
 
 /// Checks that `ssh` gets in without a question. In a terminal it may first ask
 /// its own, about the other machine's fingerprint or the key's passphrase.
 fn connect(target: &str) -> Result<()> {
-    let refused = |out: &Output| out.status.code() == Some(255);
     let mut out = ssh(target, "exit", None)?;
     if refused(&out) && std::io::stdin().is_terminal() {
         let options = [
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
         ];
-        ssh_command(&options)
+        let asked = ssh_command(&options)
             .args([target, "exit"])
             .stdout(Stdio::null())
             .status()
             .context("cannot start ssh")?;
-        out = ssh(target, "exit", None)?;
+        if asked.code() != Some(255) {
+            out = ssh(target, "exit", None)?;
+        }
     }
     ensure!(
         !refused(&out),
         "{}. `ssh {target}` must work without a password, and once in a terminal so that \
-         it knows the machine. To send your key: `ssh-copy-id {target}`",
+         it knows the machine. To send your key: `ssh-copy-id {target}`. If it has a \
+         passphrase, `ssh-add` it",
         unreachable(target, &out)
     );
     Ok(())
