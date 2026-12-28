@@ -374,7 +374,7 @@ impl Package {
         let files = tempfile::tempdir()?;
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index)?;
-            let name = entry.name().to_string();
+            let name = entry.name()?.into_owned();
             if name == "manifest.json" {
                 continue;
             }
@@ -576,7 +576,7 @@ mod tests {
 
     fn entry_names(package: &Path) -> Vec<String> {
         let zip = zip::ZipArchive::new(fs::File::open(package).unwrap()).unwrap();
-        zip.file_names().map(str::to_string).collect()
+        zip.file_names().map(|name| name.unwrap().into_owned()).collect()
     }
 
     fn manifest(package: &Path) -> Manifest {
@@ -940,7 +940,7 @@ mod tests {
             let mut entry = zip.by_index(index).unwrap();
             let mut body = Vec::new();
             entry.read_to_end(&mut body).unwrap();
-            entries.insert(entry.name().to_string(), body);
+            entries.insert(entry.name().unwrap().into_owned(), body);
         }
         edit(&mut entries);
         let copy = package.with_extension("edited");
