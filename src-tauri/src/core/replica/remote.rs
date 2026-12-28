@@ -50,6 +50,7 @@ pub struct Replica {
 #[derive(Serialize)]
 pub struct SyncReport {
     pub name: String,
+    pub target: String,
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
     /// Skills and presets left alone, which can be replaced.
     pub differing: Vec<String>,
@@ -129,25 +130,36 @@ pub fn add(
 }
 
 /// Stops syncing. The other machine is not told, and keeps its skills.
-pub fn remove(store: &SkillStore, name: &str) -> Result<Replica> {
+pub fn remove(store: &SkillStore, name: &str, target: Option<&str>) -> Result<Replica> {
     update(store, |replicas| {
-        let index = replicas.iter().position(|r| r.name == name);
-        Ok(replicas.remove(index.with_context(|| unknown(name))?))
+        let index = find(replicas, name, target)?;
+        Ok(replicas.remove(index))
     })
 }
 
-fn unknown(name: &str) -> String {
-    format!("no replica is called '{name}'; see `replicas list`")
+/// With `target`, another machine that took the name since does not count.
+fn find(replicas: &[Replica], name: &str, target: Option<&str>) -> Result<usize> {
+    let index = replicas.iter().position(|r| r.name == name);
+    let index =
+        index.with_context(|| format!("no replica is called '{name}'; see `replicas list`"))?;
+    let now = &replicas[index].target;
+    ensure!(
+        target.unwrap_or(now) == now,
+        "'{name}' is another machine now: {now}"
+    );
+    Ok(index)
 }
 
 pub fn sync(
     store: &SkillStore,
     name: &str,
+    target: Option<&str>,
     replace: ReplaceChoice,
     dry_run: bool,
 ) -> Result<SyncReport> {
-    let replica = list(store)?.into_iter().find(|r| r.name == name);
-    let replica = replica.with_context(|| unknown(name))?;
+    let mut replicas = list(store)?;
+    let index = find(&replicas, name, target)?;
+    let replica = replicas.swap_remove(index);
     let same = |r: &Replica| {
         (&r.name, &r.target, &r.cli) == (&replica.name, &replica.target, &replica.cli)
     };
@@ -267,6 +279,7 @@ fn send(
     left_out.extend(blocked.map(|step| format!("{} ({})", step.skill, step.agent)));
     Ok(SyncReport {
         name: replica.name.clone(),
+        target: replica.target.clone(),
         skipped_links: packed.skipped_links,
         differing,
         left_out,

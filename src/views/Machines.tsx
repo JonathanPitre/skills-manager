@@ -120,9 +120,10 @@ function AddDialog({
     setConnecting(true);
     setProblem(undefined);
     try {
-      const answer = await api.addReplica(target, name, fingerprint);
+      const free = replicas.some((r) => r.name === name) ? undefined : name;
+      const answer = await api.addReplica(target, free, fingerprint);
       if (answer.state === "unknown_host") setFingerprint(answer.fingerprint);
-      else if (closed.current) await api.removeReplica(answer.preview.name);
+      else if (closed.current) await api.removeReplica(answer.preview);
       else onAdded(answer.preview);
     } catch (error) {
       setFingerprint(undefined);
@@ -281,7 +282,7 @@ export function Machines() {
   /** `added` just now: without a first sync it does not stay. */
   const [preview, setPreview] = useState<{ report: api.SyncReport; added: boolean }>();
   const [previewing, setPreviewing] = useState<string>();
-  const [removing, setRemoving] = useState<string>();
+  const [removing, setRemoving] = useState<api.Replica>();
   const [leaving, setLeaving] = useState(false);
 
   const fail = useCallback(
@@ -292,10 +293,9 @@ export function Machines() {
   );
 
   const load = useCallback(async () => {
-    const [rows] = await Promise.all([
-      api.listReplicas(),
-      api.getReplicaStatus().then(setOwn, (error) => setOwn(getErrorMessage(error, t("common.error")))),
-    ]);
+    // This one can take long, and the rows would be old by then.
+    void api.getReplicaStatus().then(setOwn, (error) => setOwn(getErrorMessage(error, t("common.error"))));
+    const rows = await api.listReplicas();
     setReplicas(rows);
     setUnread(undefined);
     return rows;
@@ -317,10 +317,11 @@ export function Machines() {
     };
   }, [load, t]);
 
-  const sync = async (name: string, replace: string[] = []) => {
+  const sync = async (machine: { name: string; target: string }, replace: string[] = []) => {
+    const { name } = machine;
     setReplicas((rows) => rows?.map((r) => (r.name === name ? { ...r, syncing: true } : r)));
     try {
-      const { warning } = await api.syncReplica(name, replace, false);
+      const { warning } = await api.syncReplica(machine, replace, false);
       if (warning) toast.warning(warning);
       await load();
     } catch (error) {
@@ -331,10 +332,10 @@ export function Machines() {
   };
 
   const syncNow = async (replica: api.Replica) => {
-    if (replica.last_synced_at) return sync(replica.name);
+    if (replica.last_synced_at) return sync(replica);
     setPreviewing(replica.name);
     try {
-      setPreview({ report: await api.syncReplica(replica.name, [], true), added: false });
+      setPreview({ report: await api.syncReplica(replica, [], true), added: false });
     } catch (error) {
       fail(error);
     } finally {
@@ -344,7 +345,7 @@ export function Machines() {
 
   const closePreview = useCallback(() => {
     setPreview(undefined);
-    if (preview?.added) api.removeReplica(preview.report.name).then(load).catch(fail);
+    if (preview?.added) api.removeReplica(preview.report).then(load).catch(fail);
   }, [preview, load, fail]);
   const closeAdd = useCallback(() => setAdding(false), []);
 
@@ -440,7 +441,7 @@ export function Machines() {
                   <button
                     type="button"
                     disabled={busy || !!previewing}
-                    onClick={() => setRemoving(r.name)}
+                    onClick={() => setRemoving(r)}
                     aria-label={`${t("machines.remove")}: ${r.name}`}
                     title={t("machines.remove")}
                     className="rounded-lg p-2 text-muted outline-none transition-colors hover:bg-surface-hover hover:text-secondary focus-visible:bg-surface-hover disabled:opacity-50"
@@ -463,7 +464,7 @@ export function Machines() {
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void sync(r.name, [item])}
+                            onClick={() => void sync(r, [item])}
                             aria-label={`${t("machines.replace")}: ${item}`}
                             className={LINK}
                           >
@@ -475,7 +476,7 @@ export function Machines() {
                     <div className="mt-3 flex items-center gap-3 border-t border-amber-500/20 pt-3">
                       <p className="min-w-0 flex-1 text-muted">{t("machines.savedFirst", { name: r.name })}</p>
                       {r.differing.length > 1 && (
-                        <button type="button" disabled={busy} onClick={() => void sync(r.name, r.differing)} className={LINK}>
+                        <button type="button" disabled={busy} onClick={() => void sync(r, r.differing)} className={LINK}>
                           {t("machines.replaceAll")}
                         </button>
                       )}
@@ -513,14 +514,14 @@ export function Machines() {
           onClose={closePreview}
           onSync={() => {
             setPreview(undefined);
-            void sync(preview.report.name);
+            void sync(preview.report);
           }}
         />
       )}
       <ConfirmDialog
         open={removing !== undefined}
-        title={`${t("machines.remove")}: ${removing}`}
-        message={t("machines.removeMessage", { name: removing })}
+        title={`${t("machines.remove")}: ${removing?.name}`}
+        message={t("machines.removeMessage", { name: removing?.name })}
         confirmLabel={t("machines.remove")}
         onClose={() => setRemoving(undefined)}
         onConfirm={() => api.removeReplica(removing!).then(load).then(() => {}).catch(fail)}

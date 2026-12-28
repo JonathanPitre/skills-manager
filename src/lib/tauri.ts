@@ -957,6 +957,7 @@ export interface SyncStep {
 
 export interface SyncReport {
   name: string;
+  target: string;
   differing: string[];
   left_out: string[];
   /** `<skill path>/<link>` */
@@ -993,10 +994,13 @@ export const listReplicas = () => invoke<Replica[]>("list_replicas");
 export const addReplica = (target: string, name?: string, trusted?: string) =>
   invoke<AddReplicaAnswer>("add_replica", { target, name, trusted });
 
-export const syncReplica = (name: string, replace: string[], dryRun: boolean) =>
-  invoke<SyncReport>("sync_replica", { name, replace, dryRun });
+/** The target too, as another machine may have taken the name since. */
+type Machine = Pick<Replica, "name" | "target">;
 
-export const removeReplica = (name: string) => invoke<void>("remove_replica", { name });
+export const syncReplica = ({ name, target }: Machine, replace: string[], dryRun: boolean) =>
+  invoke<SyncReport>("sync_replica", { name, target, replace, dryRun });
+
+export const removeReplica = ({ name, target }: Machine) => invoke<void>("remove_replica", { name, target });
 
 export const getReplicaStatus = () => invoke<ReplicaStatus>("get_replica_status");
 

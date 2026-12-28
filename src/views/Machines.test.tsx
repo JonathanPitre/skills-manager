@@ -6,6 +6,7 @@ import { Machines } from "./Machines";
 
 const report = {
   name: "vps",
+  target: "me@vps",
   differing: ["pdf"],
   left_out: [],
   skipped_links: [],
@@ -79,7 +80,7 @@ it("adds a machine only after its fingerprint was confirmed, and drops it when t
   expect(node.textContent).toContain("machines.previewTitle");
 
   await press(node, "common.cancel");
-  expect(api.removeReplica).toHaveBeenCalledWith("vps");
+  expect(api.removeReplica).toHaveBeenCalledWith(report);
   expect(api.syncReplica).not.toHaveBeenCalled();
 });
 
@@ -87,15 +88,16 @@ it("shows what a first sync would do before it does it", async () => {
   api.listReplicas.mockResolvedValue([replica]);
   const node = await open();
   await press(node, "machines.sync");
-  expect(api.syncReplica.mock.calls).toEqual([["vps", [], true]]);
+  expect(api.syncReplica.mock.calls).toEqual([[replica, [], true]]);
   await press(node, "machines.previewSync");
-  expect(api.syncReplica).toHaveBeenLastCalledWith("vps", [], false);
+  expect(api.syncReplica).toHaveBeenLastCalledWith(report, [], false);
   expect(api.removeReplica).not.toHaveBeenCalled();
 });
 
 it("replaces only what the row shows", async () => {
-  api.listReplicas.mockResolvedValue([{ ...replica, last_synced_at: 1, differing: ["pdf", "docx"] }]);
+  const row = { ...replica, last_synced_at: 1, differing: ["pdf", "docx"] };
+  api.listReplicas.mockResolvedValue([row]);
   const node = await open();
   await press(node, "machines.replaceAll");
-  expect(api.syncReplica.mock.calls).toEqual([["vps", ["pdf", "docx"], false]]);
+  expect(api.syncReplica.mock.calls).toEqual([[row, ["pdf", "docx"], false]]);
 });

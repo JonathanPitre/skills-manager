@@ -115,6 +115,7 @@ pub async fn add_replica(
 #[tauri::command]
 pub async fn sync_replica(
     name: String,
+    target: String,
     mut replace: Vec<String>,
     dry_run: bool,
     app: AppHandle,
@@ -145,7 +146,7 @@ pub async fn sync_replica(
             all: false,
             names: replace,
         };
-        remote::sync(&store, &name, replace, dry_run).map_err(failed)
+        remote::sync(&store, &name, Some(&target), replace, dry_run).map_err(failed)
     })
     .await?
 }
@@ -153,14 +154,16 @@ pub async fn sync_replica(
 #[tauri::command]
 pub async fn remove_replica(
     name: String,
+    target: String,
     app: AppHandle,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        remote::remove(&store, &name).map_err(failed)?;
+        let removed = remote::remove(&store, &name, Some(&target)).map_err(failed);
+        // A refusal means the list on screen is old.
         let _ = app.emit("replicas-changed", ());
-        Ok(())
+        removed.map(drop)
     })
     .await?
 }

@@ -4670,12 +4670,12 @@ fn run_replicas(args: ReplicasArgs, store: &SkillStore, json: bool) -> anyhow::R
                 all: replace_all,
                 names: replace,
             };
-            let report = replica_remote::sync(store, &name, choice, dry_run)?;
+            let report = replica_remote::sync(store, &name, None, choice, dry_run)?;
             print_json(&report, json);
             check_failed(&report.report.failed)?;
         }
         ReplicasCommand::Remove { name } => {
-            print_json(&replica_remote::remove(store, &name)?, json);
+            print_json(&replica_remote::remove(store, &name, None)?, json);
         }
     }
     Ok(())
