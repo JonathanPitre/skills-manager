@@ -320,9 +320,12 @@ mod tests {
     #[test]
     fn a_damaged_state_file_does_not_keep_a_replica() {
         let pair = Pair::new();
+        sync_one_skill(&pair);
         pair.on("replica", |store| {
+            let err = leave(store, Some("")).err().unwrap();
+            assert!(err.to_string().contains("is a copy of"), "{err:#}");
             write(&dir(), "state.json", "{");
-            leave(store, None).unwrap();
+            leave(store, Some("")).unwrap();
             assert!(!is_replica());
         });
     }

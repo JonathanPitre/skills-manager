@@ -334,8 +334,9 @@ export function Machines() {
       await load();
     } catch (error) {
       const rows = await load().catch(() => []);
-      // The row tells it already.
-      if (!rows.find((r) => r.name === name && r.target === machine.target)?.last_error) fail(error);
+      const row = rows.find((r) => r.name === name && r.target === machine.target);
+      // Unless the row tells it already.
+      if (row?.last_error !== getErrorMessage(error, "")) fail(error);
     }
   };
 
