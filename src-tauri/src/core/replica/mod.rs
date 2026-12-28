@@ -6,6 +6,7 @@ pub mod package;
 pub mod plan;
 pub mod remote;
 pub mod state;
+pub mod tailscale;
 
 #[cfg(test)]
 pub(crate) mod test_support {

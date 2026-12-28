@@ -2,7 +2,7 @@
 //! commands it runs on one. Everything the replica decides, it decides itself.
 
 use std::fs;
-use std::io::IsTerminal;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::apply::ApplyReport;
 use super::package::{pack_for, PROTOCOL};
-use super::plan::{ItemStep, ReplaceChoice};
+use super::plan::{Action, AgentAction, ReplaceChoice};
 use super::state::ReplicaStatus;
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::with_repo_lock;
@@ -42,12 +42,19 @@ pub struct Replica {
     pub last_error: Option<String>,
     /// Skills and presets left alone at the last sync, which can be replaced.
     pub differing: Vec<String>,
+    /// What else that sync left out: `<skill>`, or `<skill> (<agent>)`.
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 #[derive(Serialize)]
 pub struct SyncReport {
     pub name: String,
+    pub target: String,
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
+    /// Skills and presets left alone, which can be replaced.
+    pub differing: Vec<String>,
+    pub left_out: Vec<String>,
     /// The sync was done, but the list of replicas does not tell.
     pub warning: Option<String>,
     #[serde(flatten)]
@@ -71,12 +78,13 @@ fn update<T>(store: &SkillStore, f: impl FnOnce(&mut Vec<Replica>) -> Result<T>)
 }
 
 /// Checks the connection and adds the replica. The report is a preview:
-/// nothing is synced yet.
+/// nothing is synced yet. With `ask`, `ssh` may ask its questions in the terminal.
 pub fn add(
     store: &SkillStore,
     target: &str,
     name: Option<&str>,
     cli: Option<&str>,
+    ask: bool,
 ) -> Result<SyncReport> {
     check_word("address", target)?;
     let host = target.trim_start_matches("ssh://");
@@ -101,8 +109,9 @@ pub fn add(
         last_synced_at: None,
         last_error: None,
         differing: Vec::new(),
+        left_out: Vec::new(),
     };
-    connect(target)?;
+    connect(target, ask)?;
     let status = match cli {
         Some(cli) => {
             check_command(cli)?;
@@ -121,25 +130,36 @@ pub fn add(
 }
 
 /// Stops syncing. The other machine is not told, and keeps its skills.
-pub fn remove(store: &SkillStore, name: &str) -> Result<Replica> {
+pub fn remove(store: &SkillStore, name: &str, target: Option<&str>) -> Result<Replica> {
     update(store, |replicas| {
-        let index = replicas.iter().position(|r| r.name == name);
-        Ok(replicas.remove(index.with_context(|| unknown(name))?))
+        let index = find(replicas, name, target)?;
+        Ok(replicas.remove(index))
     })
 }
 
-fn unknown(name: &str) -> String {
-    format!("no replica is called '{name}'; see `replicas list`")
+/// With `target`, another machine that took the name since does not count.
+fn find(replicas: &[Replica], name: &str, target: Option<&str>) -> Result<usize> {
+    let index = replicas.iter().position(|r| r.name == name);
+    let index =
+        index.with_context(|| format!("no replica is called '{name}'; see `replicas list`"))?;
+    let now = &replicas[index].target;
+    ensure!(
+        target.unwrap_or(now) == now,
+        "'{name}' is another machine now: {now}"
+    );
+    Ok(index)
 }
 
 pub fn sync(
     store: &SkillStore,
     name: &str,
+    target: Option<&str>,
     replace: ReplaceChoice,
     dry_run: bool,
 ) -> Result<SyncReport> {
-    let replica = list(store)?.into_iter().find(|r| r.name == name);
-    let replica = replica.with_context(|| unknown(name))?;
+    let mut replicas = list(store)?;
+    let index = find(&replicas, name, target)?;
+    let replica = replicas.swap_remove(index);
     let same = |r: &Replica| {
         (&r.name, &r.target, &r.cli) == (&replica.name, &replica.target, &replica.cli)
     };
@@ -172,24 +192,21 @@ pub fn sync(
 
 impl Replica {
     fn note(&mut self, done: &Result<SyncReport>) {
-        let report = match done {
-            Ok(done) => &done.report,
+        let done = match done {
+            Ok(done) => done,
             Err(err) => {
                 self.last_error = Some(format!("{err:#}"));
                 return;
             }
         };
-        let failed = report.failed.iter();
+        let failed = done.report.failed.iter();
         let failed: Vec<_> = failed
             .map(|f| format!("{}: {}", f.name, f.message))
             .collect();
         self.last_error = (!failed.is_empty()).then(|| failed.join("; "));
         self.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
-        let items = report.plan.skills.iter().chain(&report.plan.presets);
-        self.differing = items
-            .filter(|step| step.replaceable())
-            .map(|step: &ItemStep| step.name.clone())
-            .collect();
+        self.differing = done.differing.clone();
+        self.left_out = done.left_out.clone();
     }
 }
 
@@ -223,7 +240,11 @@ fn find_cli(replica: &mut Replica) -> Result<ReplicaStatus> {
     }
     // An old CLI says more than the places that have none.
     let telling = failed.iter().position(|err| !err.is::<NoAnswer>());
-    Err(failed.swap_remove(telling.unwrap_or(0)))
+    let err = failed.swap_remove(telling.unwrap_or(0));
+    Err(match err.downcast() {
+        Ok(NoAnswer(message)) => NoAnswer(message + ", or give its place with --cli").into(),
+        Err(err) => err,
+    })
 }
 
 fn send(
@@ -241,17 +262,35 @@ fn send(
         true => "replica apply - --dry-run",
         false => "replica apply -",
     };
+    let report: ApplyReport = run(replica, command, Some(&package))?;
+    let mut differing = Vec::new();
+    let mut left_out = Vec::new();
+    for step in report.plan.skills.iter().chain(&report.plan.presets) {
+        match step.action {
+            // A skill and a preset can share a name, and are replaced together.
+            _ if step.replaceable() && differing.contains(&step.name) => {}
+            _ if step.replaceable() => differing.push(step.name.clone()),
+            Action::Conflict | Action::Unsupported => left_out.push(step.name.clone()),
+            _ => {}
+        }
+    }
+    let agents = report.plan.agents.iter();
+    let blocked = agents.filter(|step| step.action == AgentAction::Blocked);
+    left_out.extend(blocked.map(|step| format!("{} ({})", step.skill, step.agent)));
     Ok(SyncReport {
         name: replica.name.clone(),
+        target: replica.target.clone(),
         skipped_links: packed.skipped_links,
+        differing,
+        left_out,
         warning: None,
-        report: run(replica, command, Some(&package))?,
+        report,
     })
 }
 
 /// The machine answered, but not as the CLI does.
 #[derive(Debug)]
-struct NoAnswer(String);
+pub struct NoAnswer(String);
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -303,7 +342,7 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
             reason(&out)
         ),
         None => bail!(NoAnswer(format!(
-            "`{}` does not run on {} ({}); install it there: {INSTALL}, or give its place with --cli",
+            "`{}` does not run on {} ({}); install it there: {INSTALL}",
             replica.cli,
             replica.target,
             reason(&out)
@@ -328,6 +367,8 @@ fn refused(out: &Output) -> bool {
 fn reason(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     match stderr.trim().trim_end_matches('.') {
+        // `LogLevel=ERROR` keeps ssh quiet about a timeout.
+        "" if refused(out) => "it stopped answering".to_string(),
         "" => out.status.to_string(),
         text => text.to_string(),
     }
@@ -337,11 +378,11 @@ fn unreachable(target: &str, out: &Output) -> String {
     format!("cannot connect to {target}: {}", reason(out))
 }
 
-/// Checks that `ssh` gets in without a question. In a terminal it may first ask
+/// Checks that `ssh` gets in without a question. With `ask` it may first ask
 /// its own, about the other machine's fingerprint or the key's passphrase.
-fn connect(target: &str) -> Result<()> {
+fn connect(target: &str, ask: bool) -> Result<()> {
     let mut out = ssh(target, "exit", None)?;
-    if refused(&out) && std::io::stdin().is_terminal() {
+    if refused(&out) && ask {
         let options = [
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
@@ -355,30 +396,126 @@ fn connect(target: &str) -> Result<()> {
             out = ssh(target, "exit", None)?;
         }
     }
-    ensure!(
-        !refused(&out),
+    if !refused(&out) {
+        return Ok(());
+    }
+    let message = format!(
         "{}. `ssh {target}` must work without a password, and once in a terminal so that \
          it knows the machine. To send your key: `ssh-copy-id {target}`. If it has a \
          passphrase, `ssh-add` it",
         unreachable(target, &out)
     );
-    Ok(())
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The banner is for a key that changed or was revoked. Never offer that one.
+    if stderr.contains("Host key verification failed") && !stderr.contains("@@@@") {
+        if let Some((fingerprint, _)) = host_key(target)? {
+            bail!(UnknownHost {
+                fingerprint,
+                message
+            });
+        }
+    }
+    bail!(message)
+}
+
+/// `ssh` does not know this machine yet. The user can say that it is the right one.
+#[derive(Debug)]
+pub struct UnknownHost {
+    pub fingerprint: String,
+    message: String,
+}
+
+impl std::fmt::Display for UnknownHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnknownHost {}
+
+/// The fingerprint a machine shows, and its lines for `known_hosts`. Nothing if
+/// it is not this machine that `ssh` does not know, but one on the way to it.
+fn host_key(target: &str) -> Result<Option<(String, String)>> {
+    let folder = tempfile::tempdir()?;
+    let known = folder.path().join("known_hosts");
+    // `ssh` takes a backslash for an escape.
+    let path = known.to_string_lossy().replace('\\', "/");
+    quiet(ssh_command(&[
+        "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new",
+        &format!("UserKnownHostsFile=\"{path}\""),
+        "PreferredAuthentications=none",
+    ]))
+    .args([target, "exit"])
+    .stdin(Stdio::null())
+    .output()?;
+    let lines = fs::read_to_string(&known).unwrap_or_default();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let mut keygen = Command::new("ssh-keygen");
+    host_process::use_host_libraries(&mut keygen);
+    let out = quiet(keygen).arg("-lf").arg(&known).output()?;
+    // "256 SHA256:… host (ED25519)"
+    let shown = String::from_utf8_lossy(&out.stdout);
+    let fingerprint = shown.split_whitespace().nth(1);
+    let fingerprint = fingerprint.context("cannot read the machine's fingerprint")?;
+    Ok(Some((fingerprint.to_string(), lines)))
+}
+
+/// Makes `ssh` know a machine, if it still shows the fingerprint the user saw.
+pub fn trust(target: &str, fingerprint: &str) -> Result<()> {
+    check_word("address", target)?;
+    let shown = host_key(target)?;
+    let (found, lines) = shown.with_context(|| format!("cannot connect to {target}"))?;
+    ensure!(
+        found == fingerprint,
+        "{target} now shows another fingerprint: {found}"
+    );
+    let folder = dirs::home_dir().context("cannot find the home folder")?;
+    let folder = folder.join(".ssh");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(&folder)?;
+    let path = folder.join("known_hosts");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    // The last line there may have no end. An empty line does no harm.
+    write!(file, "\n{lines}").with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The address with the user `ssh` would log in as.
+pub fn with_user(address: &str) -> Result<String> {
+    check_word("address", address)?;
+    let out = quiet(ssh_command(&[])).args(["-G", address]).output()?;
+    let config = String::from_utf8_lossy(&out.stdout);
+    let user = config.lines().find_map(|line| line.strip_prefix("user "));
+    Ok(user.map_or(address.to_string(), |user| format!("{user}@{address}")))
 }
 
 /// Runs `command` in that machine's shell. Never asks anything.
 fn ssh(target: &str, command: &str, stdin: Option<&Path>) -> Result<Output> {
-    let mut cmd = ssh_command(&["BatchMode=yes"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+    let mut cmd = quiet(ssh_command(&["BatchMode=yes"]));
     cmd.args([target, command]);
     cmd.stdin(match stdin {
         Some(path) => fs::File::open(path)?.into(),
         None => Stdio::null(),
     });
     cmd.output().context("cannot start ssh; is it installed?")
+}
+
+/// Without a console window on Windows.
+#[cfg_attr(not(windows), allow(unused_mut))]
+pub(super) fn quiet(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
 }
 
 fn ssh_command(options: &[&str]) -> Command {
@@ -390,6 +527,8 @@ fn ssh_command(options: &[&str]) -> Command {
         "ServerAliveInterval=15",
         "ServerAliveCountMax=4",
         "RemoteCommand=none",
+        // Less would hide that a machine's key has changed.
+        "LogLevel=ERROR",
         // A shared connection can be dead, and these limits do not apply to it.
         "ControlPath=none",
         // The user's port forwards can be taken by another session.

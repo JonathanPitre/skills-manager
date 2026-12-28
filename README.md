@@ -79,6 +79,7 @@
 - **Skill preview and source inspection** — Read `SKILL.md` / `README.md`, inspect source metadata, and compare local content with the upstream version inside the app.
 - **Custom tools** — Add your own agents/tools with custom skills directories, or override the default path for any built-in tool.
 - **Backup & multi-device sync** — Connect a private GitHub repository with one sign-in (or any Git remote), and the app backs your library up automatically and keeps all connected devices in sync. Merges are skill-aware — a rename on one machine combines cleanly with an edit on another — and true conflicts never block: your local version stays put until you choose keep mine / use remote / keep both. Snapshot versions are restorable at any time.
+- **Machines** — Keep a VPS or another computer's library the same as this one, over SSH or Tailscale, without a Git repository. Skills that differ there stay until you replace them, and their version is saved first.
 - **Activity log & Export Logs** — Install / remove / update / sync operations are recorded locally. Use **Settings → Export Logs** to bundle recent logs and activity history into a single zip for easier issue reports.
 - **Flexible app settings** — Configure repo path, sync mode, theme, text size, language, tray behavior, proxy, Git remote, update checks, and the order agents appear throughout the app — all in one place.
 - **In-app updates** — The app tells you when a new version is out and installs it for you on macOS and Windows. Nothing downloads or installs on its own: checking only notifies, and installing and restarting each take a click.
@@ -232,7 +233,7 @@ Available command groups:
 - `skills` — manage the central library and real per-agent deployments (`deploy / undeploy / status`)
 - `presets` — create, update, delete, organize, deploy, undeploy, and inspect presets
 - `git` — operate on the git-backed `skills/` repository (`clone`, `pull`, `push`, `commit`, `versions`, `restore`)
-- `replicas` / `replica` — keep other machines' libraries the same as this one, over SSH: `replicas add me@vps` shows a preview, then `replicas sync vps`. The other machine needs this CLI, and `ssh me@vps` must work without a password. Without SSH, use `replicas pack` here and `replica apply` there. Git sync pauses on a replica until you run `replica leave` on it. To reach a Windows machine over SSH, see [Windows SSH setup](docs/windows-ssh-setup.md)
+- `replicas` / `replica` — keep other machines' libraries the same as this one, over SSH (the app's **Machines** page does the same): `replicas add me@vps` shows a preview, then `replicas sync vps`. The other machine needs this CLI, and `ssh me@vps` must work without a password. Without SSH, use `replicas pack` here and `replica apply` there. Git sync pauses on a replica until you run `replica leave` on it. To reach a Windows machine over SSH, see [Windows SSH setup](docs/windows-ssh-setup.md)
 
 Extra flags:
 - `--skills-root <path>` — operate on a cloned/exported skills repo directly instead of the local app default. The manager's state (DB, presets, cache, logs) lives in `~/.skills-manager/external/<name>-<hash>/`, namespaced by the canonical path of the skills root, so the external checkout itself stays clean.

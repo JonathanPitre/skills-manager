@@ -13,6 +13,7 @@ import {
   FolderOpen,
   GripVertical,
   Link2,
+  Monitor,
   ChevronDown,
   ChevronRight,
 } from "lucide-react";
@@ -206,6 +207,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const NAV_ITEMS = [
     { name: t("sidebar.mySkills"), path: "/my-skills", icon: Layers },
     { name: t("sidebar.installSkills"), path: "/install", icon: Download },
+    { name: t("sidebar.machines"), path: "/machines", icon: Monitor },
   ];
 
   // Backup is reached from Settings.

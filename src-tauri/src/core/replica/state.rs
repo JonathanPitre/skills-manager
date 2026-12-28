@@ -137,14 +137,28 @@ fn is_edited(root: &Path, rows: &SkillRows, record: &ReceivedSkill) -> Result<bo
 
 /// Makes this library no replica any more. Skills, presets, agent folders and
 /// saved copies stay, apart from what a stopped apply left to finish. Returns
-/// the agent folder that could not be put back.
-pub fn leave(store: &SkillStore) -> Result<Option<Failure>> {
+/// the agent folder that could not be put back. With `source`, a library that
+/// became a copy of another one since is left alone. An empty `source` stands
+/// for an unknown one: then only a library whose status cannot be read leaves.
+pub fn leave(store: &SkillStore, source: Option<&str>) -> Result<Option<Failure>> {
     sync_metadata::with_repo_lock("leave replica", || {
         // Not `current`: a damaged state file must not pause Git for good.
         ensure!(
             exists(&dir().join("state.json"))?,
             "this library is not a replica"
         );
+        let now = match source {
+            None => None,
+            Some("") => status(store, false).ok().and_then(|status| status.source),
+            Some(_) => current().ok().flatten().map(|state| state.source),
+        };
+        if let Some(now) = now {
+            ensure!(
+                source == Some(now.id.as_str()),
+                "this library is a copy of {} now",
+                now.name
+            );
+        }
         let lost = apply::finish_stopped(store, &apply::new_saved_dir()?)?;
         forget().map_err(|err| apply::with_failures(err, lost.as_slice()))?;
         Ok(lost)
@@ -276,7 +290,7 @@ mod tests {
             });
             let before = kept(&pair);
             pair.on("replica", |store| {
-                assert!(leave(store).unwrap().is_none());
+                assert!(leave(store, None).unwrap().is_none());
                 assert!(!dir().exists());
                 assert!(!is_replica());
                 assert_eq!(auto_backup::is_enabled(store), enabled);
@@ -293,7 +307,7 @@ mod tests {
     fn after_leaving_identical_skills_are_adopted_again() {
         let pair = Pair::new();
         sync_one_skill(&pair);
-        pair.on("replica", |store| drop(leave(store).unwrap()));
+        pair.on("replica", |store| drop(leave(store, None).unwrap()));
         let report = sync(&pair);
         assert!(report.plan.skills[0].action == Action::Adopt);
         assert!(report.saved_to.is_none());
@@ -303,19 +317,24 @@ mod tests {
     fn only_a_replica_can_leave() {
         let pair = Pair::new();
         pair.on("replica", |store| {
-            let err = leave(store).err().unwrap();
+            let err = leave(store, None).err().unwrap();
             assert!(err.to_string().contains("not a replica"), "{err:#}");
         });
     }
 
     #[test]
-    fn a_damaged_state_file_does_not_keep_a_replica() {
-        let pair = Pair::new();
-        pair.on("replica", |store| {
-            write(&dir(), "state.json", "{");
-            leave(store).unwrap();
-            assert!(!is_replica());
-        });
+    fn a_damaged_file_does_not_keep_a_replica() {
+        for damage in ["state.json", "skills/damaged.json"] {
+            let pair = Pair::new();
+            sync_one_skill(&pair);
+            pair.on("replica", |store| {
+                let err = leave(store, Some("")).err().unwrap();
+                assert!(err.to_string().contains("is a copy of"), "{err:#}");
+                write(&dir(), damage, "{");
+                leave(store, Some("")).unwrap();
+                assert!(!is_replica());
+            });
+        }
     }
 
     #[test]
@@ -326,10 +345,10 @@ mod tests {
             // A file where the work folder goes cannot be cleared away.
             let work = central_repo::skills_dir().join(".replica-work");
             write(&central_repo::skills_dir(), ".replica-work", "?");
-            assert!(leave(store).is_err());
+            assert!(leave(store, None).is_err());
             assert!(current().unwrap().is_some());
             fs::remove_file(work).unwrap();
-            leave(store).unwrap();
+            leave(store, None).unwrap();
             assert!(!is_replica());
         });
     }
@@ -355,10 +374,10 @@ mod tests {
                 mode(0o755);
                 return;
             }
-            assert!(leave(store).is_err());
+            assert!(leave(store, None).is_err());
             assert!(current().unwrap().is_some());
             mode(0o755);
-            leave(store).unwrap();
+            leave(store, None).unwrap();
             assert!(!dir().exists());
         });
     }

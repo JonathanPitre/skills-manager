@@ -125,14 +125,16 @@ enum ReplicasCommand {
     ///
     /// Result: an array of `name`, `target`, `cli`, `last_synced_at` (Unix ms,
     /// null before the first sync), `last_error` (null if the last sync went
-    /// well), `differing` (names left alone there, which --replace overwrites).
+    /// well), `differing` (names left alone there, which --replace overwrites),
+    /// `left_out` (what else was not synced: `skill`, or `skill (agent)`).
     List,
     /// Make a replica the same as this library
     ///
-    /// Sends only the skills that differ. Result: `name`, `skipped_links`,
-    /// `warning` (null, or why `replicas list` does not show this sync), and
-    /// the fields of `replica apply` there. If `failed` is not empty the exit
-    /// code is 1, and the other items stay applied.
+    /// Sends only the skills that differ. Result: `name`, `target`,
+    /// `skipped_links`, `differing` and `left_out` (as in `replicas list`), `warning` (null, or
+    /// why `replicas list` does not show this sync), and the fields of
+    /// `replica apply` there. If `failed` is not empty the exit code is 1, and
+    /// the other items stay applied.
     Sync {
         name: String,
         /// Report what would happen and change nothing
@@ -4651,7 +4653,10 @@ fn run_replicas(args: ReplicasArgs, store: &SkillStore, json: bool) -> anyhow::R
     match args.command {
         ReplicasCommand::Pack { out } => print_json(&replica_package::pack(store, &out)?, json),
         ReplicasCommand::Add { target, name, cli } => {
-            let report = replica_remote::add(store, &target, name.as_deref(), cli.as_deref())?;
+            let report = {
+                let ask = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                replica_remote::add(store, &target, name.as_deref(), cli.as_deref(), ask)?
+            };
             print_json(&report, json);
         }
         ReplicasCommand::List => print_json(&replica_remote::list(store)?, json),
@@ -4665,12 +4670,12 @@ fn run_replicas(args: ReplicasArgs, store: &SkillStore, json: bool) -> anyhow::R
                 all: replace_all,
                 names: replace,
             };
-            let report = replica_remote::sync(store, &name, choice, dry_run)?;
+            let report = replica_remote::sync(store, &name, None, choice, dry_run)?;
             print_json(&report, json);
             check_failed(&report.report.failed)?;
         }
         ReplicasCommand::Remove { name } => {
-            print_json(&replica_remote::remove(store, &name)?, json);
+            print_json(&replica_remote::remove(store, &name, None)?, json);
         }
     }
     Ok(())
@@ -4720,7 +4725,7 @@ fn run_replica(args: ReplicaArgs, store: &SkillStore, json: bool) -> anyhow::Res
             print_json(&replica_state::status(store, files)?, json);
         }
         ReplicaCommand::Leave => {
-            let failed: Vec<Failure> = replica_state::leave(store)?.into_iter().collect();
+            let failed: Vec<Failure> = replica_state::leave(store, None)?.into_iter().collect();
             let report = LeaveReport {
                 left: true,
                 git_paused: replica_state::is_replica(),
