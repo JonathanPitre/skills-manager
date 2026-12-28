@@ -223,8 +223,10 @@ enum ReplicaCommand {
     /// Stop being a replica and allow Git sync again
     ///
     /// Skills, presets, agent folders and saved copies stay, after finishing
-    /// what a stopped apply left. Refused if this is not a replica. Result: `left`, `git_paused`, `failed`. A `failed` entry
-    /// (exit 1) is an agent folder that could not be put back: its message says
+    /// what a stopped apply left. Remove this machine on the source too, or its
+    /// next sync, which can be automatic, makes this a replica again. Refused
+    /// if this is not a replica. Result: `left`, `git_paused`, `failed`. A
+    /// `failed` entry (exit 1) is an agent folder that could not be put back: its message says
     /// where it was saved. The library has left all the same.
     Leave,
 }
