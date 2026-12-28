@@ -793,7 +793,7 @@ pub fn deployed_records(
                 Ok(sync_engine::TargetState::RealDir) => row.mode == "copy",
                 Ok(_) => false,
                 Err(e) => {
-                    log::warn!("Cannot check the deployment at {}: {e}", row.target_path);
+                    log::debug!("Cannot check the deployment at {}: {e}", row.target_path);
                     true
                 }
             };

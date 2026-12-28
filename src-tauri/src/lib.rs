@@ -950,6 +950,7 @@ pub fn run() {
             // changes; the first round also uploads whatever the exit-time
             // commit captured last session.
             core::auto_backup::start(app.handle().clone(), store_for_setup.clone());
+            commands::replicas::start_auto_sync(app.handle().clone(), store_for_setup.clone());
 
             // One-time (idempotent) security migration: move credentials
             // embedded in the backup remote URL into the OS keychain so no

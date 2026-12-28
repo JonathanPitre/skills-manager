@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -10,6 +11,7 @@ use crate::core::replica::plan::ReplaceChoice;
 use crate::core::replica::remote::{self, NoAnswer, Replica, SyncReport, UnknownHost};
 use crate::core::replica::state::{self, ReplicaStatus};
 use crate::core::replica::tailscale::{self, Machine};
+use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::SkillStore;
 
 /// The names of the machines this app is syncing now.
@@ -39,6 +41,92 @@ impl Drop for Syncing {
         syncing().remove(&self.1);
         let _ = self.0.emit("replicas-changed", ());
     }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// A change is sent when nothing else has changed for this long.
+const SETTLED_MS: i64 = 8_000;
+/// The wait when this side cannot read its list or note a sync.
+const AFTER_PROBLEM: Duration = Duration::from_secs(60);
+
+/// Keeps the machines that were synced before the same as this library.
+pub fn start_auto_sync(app: AppHandle, store: Arc<SkillStore>) {
+    tauri::async_runtime::spawn(async move {
+        let mut seen = (String::new(), 0);
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            let (app, store, last) = (app.clone(), store.clone(), seen.clone());
+            let round = tauri::async_runtime::spawn_blocking(move || auto_sync(&app, &store, last));
+            let problem = match round.await {
+                Ok(Ok(now)) => {
+                    seen = now;
+                    continue;
+                }
+                Ok(Err(err)) => format!("{err:#}"),
+                Err(err) => err.to_string(),
+            };
+            log::warn!("automatic sync: {problem}");
+            tokio::time::sleep(AFTER_PROBLEM).await;
+        }
+    });
+}
+
+/// `seen` is the library at the last look, and since when it is like that.
+fn auto_sync(
+    app: &AppHandle,
+    store: &SkillStore,
+    seen: (String, i64),
+) -> anyhow::Result<(String, i64)> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let Some(library) = remote::library_to_sync(store)? else {
+        return Ok(seen);
+    };
+    if library != seen.0 {
+        return Ok((library, now));
+    }
+    let due = || -> anyhow::Result<Vec<Replica>> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut replicas = remote::list(store)?;
+        replicas.retain(|replica| replica.is_due(&library, now));
+        Ok(replicas)
+    };
+    let is_still_due = |name: &str, target: &str| -> anyhow::Result<bool> {
+        Ok(due()?.iter().any(|r| r.name == name && r.target == target))
+    };
+    let machines = due()?;
+    if machines.is_empty()
+        || (0..SETTLED_MS).contains(&(now - seen.1))
+        // Something is changing the library now, and a sync could fail on it.
+        || RepoLock::acquire("automatic sync").is_err()
+    {
+        return Ok(seen);
+    }
+    for Replica { name, target, .. } in machines {
+        // The one before can take long. This one may have been synced, or
+        // removed and added again, since.
+        if !is_still_due(&name, &target)? {
+            continue;
+        }
+        let Ok(_syncing) = Syncing::start(app.clone(), name.clone()) else {
+            continue;
+        };
+        match remote::sync(store, &name, Some(&target), ReplaceChoice::default(), false) {
+            Ok(done) => {
+                if let Some(warning) = done.warning {
+                    anyhow::bail!("{name}: {warning}");
+                }
+            }
+            Err(err) => {
+                log::info!("automatic sync: {name}: {err:#}");
+                // After a failure that was noted, it has to wait.
+                anyhow::ensure!(
+                    !is_still_due(&name, &target)?,
+                    "{name}: cannot note this sync"
+                );
+            }
+        }
+    }
+    Ok(seen)
 }
 
 /// `not_found` means that the machine answers, but has no Skills Manager.
