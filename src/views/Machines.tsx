@@ -11,7 +11,7 @@ import { formatRelativeTime } from "../lib/relativeTime";
 import { cn } from "../utils";
 
 const INSTALL_GUIDE = "https://github.com/xingkongliang/skills-manager#cli";
-const LINK = "text-[13px] font-medium text-accent-light hover:underline outline-none";
+const LINK = "text-[13px] font-medium text-accent-light hover:underline focus-visible:underline outline-none disabled:pointer-events-none disabled:opacity-50";
 const SMALL_BUTTON = "app-button-secondary px-3 py-1.5";
 
 /** What the machine says, with the way out when it needs (a newer) Skills Manager. */
@@ -30,8 +30,18 @@ function Problem({ message, className }: { message: string; className?: string }
 }
 
 function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        const fields = [...box.current!.querySelectorAll<HTMLElement>(":is(button, input):enabled")];
+        const at = fields.findIndex((field) => field === document.activeElement);
+        if (at !== -1 && at !== (e.shiftKey ? 0 : fields.length - 1)) return;
+        e.preventDefault();
+        fields.at(e.shiftKey ? -1 : 0)?.focus();
+        return;
+      }
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
       onClose();
@@ -44,6 +54,7 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={onClose} />
       <div
+        ref={box}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -89,13 +100,16 @@ function AddDialog({
     replicas.some((r) => r.target.slice(r.target.lastIndexOf("@") + 1) === m.address);
 
   const pick = async (machine: api.TailscaleMachine) => {
-    const full = await api.getSshAddress(machine.address).catch(() => machine.address);
-    setAddress(full);
+    setAddress(machine.address);
     setProblem(undefined);
+    const full = await api.getSshAddress(machine.address).catch(() => machine.address);
+    // Another one may have been picked or typed meanwhile.
+    setAddress((now) => (now === machine.address ? full : now));
     // The user name is the part that can be wrong.
     requestAnimationFrame(() => {
-      input.current?.focus();
-      input.current?.setSelectionRange(0, Math.max(0, full.lastIndexOf("@")));
+      if (input.current?.value !== full) return;
+      input.current.focus();
+      input.current.setSelectionRange(0, Math.max(0, full.lastIndexOf("@")));
     });
   };
 
@@ -175,7 +189,7 @@ function AddDialog({
                 autoCapitalize="off"
                 autoCorrect="off"
                 spellCheck={false}
-                disabled={connecting}
+                readOnly={connecting}
                 className="app-input font-mono font-normal"
               />
             </label>
@@ -183,7 +197,8 @@ function AddDialog({
         )}
         {problem && <Problem message={problem} className="min-h-0 overflow-y-auto" />}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} className={SMALL_BUTTON}>
+          {/* The field that had the focus is gone when the fingerprint shows. */}
+          <button key={fingerprint} type="button" autoFocus={!!fingerprint} onClick={onClose} className={SMALL_BUTTON}>
             {t("common.cancel")}
           </button>
           <button type="submit" disabled={connecting || !target} className="app-button-primary px-3 py-1.5">
@@ -216,7 +231,7 @@ function PreviewDialog({
     { key: "same", names: names("adopt", "unchanged") },
     { key: "different", names: differing, note: t("machines.keptUntil") },
     { key: "removed", names: names("delete") },
-    { key: "notCopied", names: names("conflict", "unsupported").filter((n) => !differing.includes(n)) },
+    { key: "notCopied", names: preview.left_out },
     { key: "skippedLinks", names: preview.skipped_links },
     { key: "agentsSkipped", names: [...new Set(agents)] },
   ].filter((row) => row.names.length > 0);
@@ -282,7 +297,11 @@ export function Machines() {
   }, [t]);
 
   useEffect(() => {
-    const reload = () => void load().catch(fail);
+    const reload = () =>
+      void load().catch((error) => {
+        setReplicas((rows) => rows ?? []);
+        fail(error);
+      });
     reload();
     const events = ["replicas-changed", "app-files-changed"].map((event) => listen(event, reload));
     // A sync into this library that changes no files sends no event. "x ago" grows too.
@@ -294,6 +313,7 @@ export function Machines() {
   }, [load, fail]);
 
   const sync = async (name: string, replace: string[] = []) => {
+    setReplicas((rows) => rows?.map((r) => (r.name === name ? { ...r, syncing: true } : r)));
     try {
       const { warning } = await api.syncReplica(name, replace, false);
       if (warning) toast.warning(warning);
@@ -327,7 +347,7 @@ export function Machines() {
 
   const ago = (ms: number) => t("machines.synced", { time: formatRelativeTime(ms, i18n.language) });
   const source = typeof own === "string" ? own : own.source && t("machines.copyOf", { name: own.source.name });
-  const sourceName = typeof own === "string" ? "" : (own.source?.name ?? "");
+  const sourceName = typeof own === "string" ? t("machines.otherMachine") : (own.source?.name ?? "");
   const saved = typeof own !== "string" && own.saved_copies;
 
   return (
@@ -335,7 +355,12 @@ export function Machines() {
       <div className="app-page-header flex min-h-10 items-center justify-between gap-3">
         <h1 className="app-page-title">{t("machines.title")}</h1>
         {!source && (
-          <button type="button" onClick={() => setAdding(true)} className="app-button-primary px-3 py-2">
+          <button
+            type="button"
+            disabled={!!previewing}
+            onClick={() => setAdding(true)}
+            className="app-button-primary px-3 py-2"
+          >
             <Plus className="h-4 w-4" />
             {t("machines.add")}
           </button>
@@ -396,7 +421,12 @@ export function Machines() {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
-                  <button type="button" disabled={busy} onClick={() => void syncNow(r)} className={SMALL_BUTTON}>
+                  <button
+                    type="button"
+                    disabled={busy || (!!previewing && !r.last_synced_at)}
+                    onClick={() => void syncNow(r)}
+                    className={SMALL_BUTTON}
+                  >
                     <RefreshCw className={cn("h-4 w-4", busy && "animate-spin")} />
                     {t(busy ? "machines.syncing" : r.last_error ? "machines.retry" : "machines.sync")}
                   </button>
@@ -412,13 +442,24 @@ export function Machines() {
                   </button>
                 </div>
                 {r.last_error && <Problem message={r.last_error} />}
+                {r.left_out.length > 0 && (
+                  <p className="text-amber-700 [overflow-wrap:anywhere] dark:text-amber-300">
+                    {t("machines.notCopied", { count: r.left_out.length })}: {r.left_out.join(", ")}
+                  </p>
+                )}
                 {r.differing.length > 0 && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
                     <ul className="space-y-1.5">
-                      {r.differing.map((item, index) => (
-                        <li key={`${item}-${index}`} className="flex items-center gap-3">
+                      {r.differing.map((item) => (
+                        <li key={item} className="flex items-center gap-3">
                           <span className="min-w-0 flex-1 truncate font-medium text-secondary">{item}</span>
-                          <button type="button" disabled={busy} onClick={() => void sync(r.name, [item])} className={LINK}>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void sync(r.name, [item])}
+                            aria-label={`${t("machines.replace")}: ${item}`}
+                            className={LINK}
+                          >
                             {t("machines.replace")}
                           </button>
                         </li>

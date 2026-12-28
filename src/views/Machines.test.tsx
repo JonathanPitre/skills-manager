@@ -7,6 +7,7 @@ import { Machines } from "./Machines";
 const report = {
   name: "vps",
   differing: ["pdf"],
+  left_out: [],
   skipped_links: [],
   warning: null,
   git_paused: false,
@@ -20,6 +21,7 @@ const replica = {
   last_synced_at: null as number | null,
   last_error: null,
   differing: [] as string[],
+  left_out: [],
   syncing: false,
 };
 const api = vi.hoisted(() => ({

@@ -125,12 +125,13 @@ enum ReplicasCommand {
     ///
     /// Result: an array of `name`, `target`, `cli`, `last_synced_at` (Unix ms,
     /// null before the first sync), `last_error` (null if the last sync went
-    /// well), `differing` (names left alone there, which --replace overwrites).
+    /// well), `differing` (names left alone there, which --replace overwrites),
+    /// `left_out` (what else was not synced: `skill`, or `skill (agent)`).
     List,
     /// Make a replica the same as this library
     ///
     /// Sends only the skills that differ. Result: `name`, `skipped_links`,
-    /// `warning` (null, or why `replicas list` does not show this sync), and
+    /// `differing` and `left_out` (as in `replicas list`), `warning` (null, or why `replicas list` does not show this sync), and
     /// the fields of `replica apply` there. If `failed` is not empty the exit
     /// code is 1, and the other items stay applied.
     Sync {

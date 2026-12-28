@@ -942,6 +942,8 @@ export interface Replica {
   last_error: string | null;
   /** Skills and presets left alone at the last sync, which can be replaced. */
   differing: string[];
+  /** What else that sync left out: `<skill>`, or `<skill> (<agent>)`. */
+  left_out: string[];
   syncing: boolean;
 }
 
@@ -956,6 +958,7 @@ export interface SyncStep {
 export interface SyncReport {
   name: string;
   differing: string[];
+  left_out: string[];
   /** `<skill path>/<link>` */
   skipped_links: string[];
   warning: string | null;

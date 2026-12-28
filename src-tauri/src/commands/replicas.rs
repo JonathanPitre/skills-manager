@@ -115,7 +115,7 @@ pub async fn add_replica(
 #[tauri::command]
 pub async fn sync_replica(
     name: String,
-    replace: Vec<String>,
+    mut replace: Vec<String>,
     dry_run: bool,
     app: AppHandle,
     store: State<'_, Arc<SkillStore>>,
@@ -126,6 +126,21 @@ pub async fn sync_replica(
             true => None,
             false => Some(Syncing::start(app, name.clone())?),
         };
+        if !replace.is_empty() {
+            // One that is gone from this library since would refuse the others.
+            let skills = store
+                .get_all_skills()
+                .map_err(failed)?
+                .into_iter()
+                .map(|s| s.name);
+            let presets = store
+                .get_all_scenarios()
+                .map_err(failed)?
+                .into_iter()
+                .map(|s| s.name);
+            let known: BTreeSet<String> = skills.chain(presets).collect();
+            replace.retain(|name| known.contains(name));
+        }
         let replace = ReplaceChoice {
             all: false,
             names: replace,
@@ -138,11 +153,14 @@ pub async fn sync_replica(
 #[tauri::command]
 pub async fn remove_replica(
     name: String,
+    app: AppHandle,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        remote::remove(&store, &name).map(drop).map_err(failed)
+        remote::remove(&store, &name).map_err(failed)?;
+        let _ = app.emit("replicas-changed", ());
+        Ok(())
     })
     .await?
 }

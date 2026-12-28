@@ -53,6 +53,8 @@ pub fn machines() -> Vec<Machine> {
     let status = PLACES.iter().find_map(|place| {
         let mut cmd = Command::new(place);
         host_process::use_host_libraries(&mut cmd);
+        // On macOS the same file is the app, and guesses which of the two to be.
+        cmd.env("TAILSCALE_BE_CLI", "1");
         let out = quiet(cmd).args(["status", "--json"]).output().ok()?;
         serde_json::from_slice::<Status>(&out.stdout).ok()
     });

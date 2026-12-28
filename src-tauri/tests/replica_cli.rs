@@ -245,6 +245,20 @@ esac
     let status = ok(&vps, &["replica", "status"]);
     assert_eq!(status["edited"], serde_json::json!([]));
 
+    std::fs::remove_file(vps.join("lost")).unwrap();
+
+    // An agent there has its own folder of that name.
+    for home in [&source, &vps] {
+        let agent = home.join("alpha");
+        let agent = agent.to_str().unwrap();
+        ok(home, &["agents", "add-custom", "alpha", "--path", agent]);
+    }
+    ok(&source, &["skills", "deploy", "one", "--agent", "alpha"]);
+    std::fs::create_dir_all(vps.join("alpha/one")).unwrap();
+    ok(&source, &["replicas", "sync", "vps"]);
+    let listed = ok(&source, &["replicas", "list"]);
+    assert_eq!(listed[0]["left_out"], serde_json::json!(["one (alpha)"]));
+
     ok(&source, &["replicas", "remove", "vps"]);
     assert_eq!(ok(&source, &["replicas", "list"]), serde_json::json!([]));
     assert!(file(&vps, "one").exists());

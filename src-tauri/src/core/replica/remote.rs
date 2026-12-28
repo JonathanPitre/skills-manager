@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::apply::ApplyReport;
 use super::package::{pack_for, PROTOCOL};
-use super::plan::{ItemStep, ReplaceChoice};
+use super::plan::{Action, AgentAction, ReplaceChoice};
 use super::state::ReplicaStatus;
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::with_repo_lock;
@@ -42,6 +42,9 @@ pub struct Replica {
     pub last_error: Option<String>,
     /// Skills and presets left alone at the last sync, which can be replaced.
     pub differing: Vec<String>,
+    /// What else that sync left out: `<skill>`, or `<skill> (<agent>)`.
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +53,7 @@ pub struct SyncReport {
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
     /// Skills and presets left alone, which can be replaced.
     pub differing: Vec<String>,
+    pub left_out: Vec<String>,
     /// The sync was done, but the list of replicas does not tell.
     pub warning: Option<String>,
     #[serde(flatten)]
@@ -104,6 +108,7 @@ pub fn add(
         last_synced_at: None,
         last_error: None,
         differing: Vec::new(),
+        left_out: Vec::new(),
     };
     connect(target, ask)?;
     let status = match cli {
@@ -189,6 +194,7 @@ impl Replica {
         self.last_error = (!failed.is_empty()).then(|| failed.join("; "));
         self.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
         self.differing = done.differing.clone();
+        self.left_out = done.left_out.clone();
     }
 }
 
@@ -222,7 +228,11 @@ fn find_cli(replica: &mut Replica) -> Result<ReplicaStatus> {
     }
     // An old CLI says more than the places that have none.
     let telling = failed.iter().position(|err| !err.is::<NoAnswer>());
-    Err(failed.swap_remove(telling.unwrap_or(0)))
+    let err = failed.swap_remove(telling.unwrap_or(0));
+    Err(match err.downcast() {
+        Ok(NoAnswer(message)) => NoAnswer(message + ", or give its place with --cli").into(),
+        Err(err) => err,
+    })
 }
 
 fn send(
@@ -241,12 +251,25 @@ fn send(
         false => "replica apply -",
     };
     let report: ApplyReport = run(replica, command, Some(&package))?;
-    let items = report.plan.skills.iter().chain(&report.plan.presets);
-    let differing = items.filter(|step| step.replaceable());
+    let mut differing = Vec::new();
+    let mut left_out = Vec::new();
+    for step in report.plan.skills.iter().chain(&report.plan.presets) {
+        match step.action {
+            // A skill and a preset can share a name, and are replaced together.
+            _ if step.replaceable() && differing.contains(&step.name) => {}
+            _ if step.replaceable() => differing.push(step.name.clone()),
+            Action::Conflict | Action::Unsupported => left_out.push(step.name.clone()),
+            _ => {}
+        }
+    }
+    let agents = report.plan.agents.iter();
+    let blocked = agents.filter(|step| step.action == AgentAction::Blocked);
+    left_out.extend(blocked.map(|step| format!("{} ({})", step.skill, step.agent)));
     Ok(SyncReport {
         name: replica.name.clone(),
         skipped_links: packed.skipped_links,
-        differing: differing.map(|step: &ItemStep| step.name.clone()).collect(),
+        differing,
+        left_out,
         warning: None,
         report,
     })
@@ -306,7 +329,7 @@ fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>)
             reason(&out)
         ),
         None => bail!(NoAnswer(format!(
-            "`{}` does not run on {} ({}); install it there: {INSTALL}, or give its place with --cli",
+            "`{}` does not run on {} ({}); install it there: {INSTALL}",
             replica.cli,
             replica.target,
             reason(&out)
@@ -489,6 +512,8 @@ fn ssh_command(options: &[&str]) -> Command {
         "ServerAliveInterval=15",
         "ServerAliveCountMax=4",
         "RemoteCommand=none",
+        // Less would hide that a machine's key has changed.
+        "LogLevel=ERROR",
         // A shared connection can be dead, and these limits do not apply to it.
         "ControlPath=none",
         // The user's port forwards can be taken by another session.
