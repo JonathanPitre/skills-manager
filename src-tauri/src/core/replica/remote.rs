@@ -392,6 +392,8 @@ fn ssh_command(options: &[&str]) -> Command {
         "RemoteCommand=none",
         // A shared connection can be dead, and these limits do not apply to it.
         "ControlPath=none",
+        // The user's port forwards can be taken by another session.
+        "ClearAllForwardings=yes",
     ];
     for option in always.iter().chain(options) {
         cmd.args(["-o", option]);
