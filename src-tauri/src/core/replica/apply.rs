@@ -30,13 +30,13 @@ use crate::core::{central_repo, content_hash, file_watcher, skill_metadata};
 /// The system's error for a rename to another disk.
 const OTHER_DISK: i32 = if cfg!(windows) { 17 } else { 18 };
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Failure {
     pub name: String,
     pub message: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ApplyReport {
     pub dry_run: bool,
     #[serde(flatten)]
@@ -80,6 +80,11 @@ pub fn apply(
 ) -> Result<ApplyReport> {
     let package = Package::open(package)?;
     check_source(store, &package)?;
+    // A source that sends the package itself puts the choice in it.
+    let replace = match &package.manifest.sent {
+        Some(choice) => choice,
+        None => replace,
+    };
     if dry_run {
         return Ok(ApplyReport {
             dry_run,
@@ -536,8 +541,18 @@ impl Run<'_> {
         for (relative, file) in &entry.files {
             let to = new.join(relative);
             fs::create_dir_all(to.parent().context("file has no folder")?)?;
-            fs::copy(self.package.file(&file.sha256), &to)
-                .with_context(|| format!("cannot write {relative}"))?;
+            let mut from = self.package.file(&file.sha256);
+            let sent = exists(&from)?;
+            if !sent {
+                // The source leaves out a skill that is the same here.
+                from = self.root.join(&entry.path).join(relative);
+            }
+            let copied = fs::copy(from, &to);
+            ensure!(
+                sent || (copied.is_ok() && file_entry(&to)?.same(file)),
+                "{relative} changed during the sync; sync again"
+            );
+            copied.with_context(|| format!("cannot write {relative}"))?;
             #[cfg(unix)]
             set_executable(&to, file.executable)?;
         }
@@ -1467,7 +1482,8 @@ fn move_metadata(store: &SkillStore, journal: &Journal, new: &str) -> Result<()>
     state::write_json(&own, &meta)
 }
 
-fn work_dir() -> PathBuf {
+/// Exists only while an apply runs, or after one was stopped.
+pub(crate) fn work_dir() -> PathBuf {
     central_repo::skills_dir().join(".replica-work")
 }
 
@@ -3175,6 +3191,29 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_agent_loses_the_old_folder_of_a_renamed_skill() {
+        for mode in MODES {
+            let pair = Pair::new();
+            let id = given(&pair, mode, &["alpha"]);
+            setting(&pair, "disabled_tools", r#"["alpha"]"#);
+            if mode == "copy" {
+                edit_copy(&pair, "alpha", "s", "SKILL.md", "mine");
+            }
+            move_skill(&pair, "source", &id, "t");
+            give(&pair, "source", &id, "alpha");
+            sync(&pair);
+            assert_eq!(names(&pair, "alpha"), [""; 0], "{mode}");
+            assert_eq!(targets(&pair), [], "{mode}");
+            let copy = ("agents/alpha/s/SKILL.md".into(), "mine".into());
+            assert_eq!(saved(&pair).contains(&copy), mode == "copy");
+
+            setting(&pair, "disabled_tools", "[]");
+            sync(&pair);
+            assert_eq!(seen(&pair, "alpha", "t").unwrap(), "v1", "{mode}");
+        }
+    }
+
+    #[test]
     fn a_folder_we_did_not_create_is_left_alone() {
         for mode in MODES {
             let pair = Pair::new();
@@ -3946,13 +3985,8 @@ mod tests {
             |pair, point| {
                 let seen = seen(pair, "alpha", "s").unwrap();
                 let copy = ("agents/alpha/s/SKILL.md".to_string(), "mine".to_string());
-                if point.ends_with("first rename") {
-                    // The launch dropped the record, so nothing tells whose it is.
-                    assert_eq!((&*seen, targets(pair).len()), ("mine", 0));
-                } else {
-                    assert_eq!(seen, "v2", "{point}");
-                    assert!(saved(pair).contains(&copy), "{point}");
-                }
+                assert_eq!(seen, "v2", "{point}");
+                assert!(saved(pair).contains(&copy), "{point}");
             },
         );
     }
@@ -4229,6 +4263,39 @@ mod tests {
             assert_eq!(store.get_all_skills().unwrap().len(), 1);
             assert!(!state::is_replica());
         });
+    }
+
+    #[test]
+    fn a_write_after_a_stopped_apply_forgets_no_skill() {
+        for to in ["s", "t"] {
+            for point in ["first rename", "second rename"] {
+                for leaves in [true, false] {
+                    let pair = Pair::new();
+                    let id = pair.skill("source", "s", V1);
+                    sync(&pair);
+                    preset(&pair, "replica", "own", "own", &[&id]);
+                    if to != "s" {
+                        move_skill(&pair, "source", &id, to);
+                    }
+                    edit(&pair, "source", to, "SKILL.md", "v2");
+                    let package = pair.package();
+                    stop_at(&pair, &package, point);
+                    pair.on("replica", |store| {
+                        sync_metadata::write_all_from_db(store).unwrap()
+                    });
+                    if leaves {
+                        pair.on("replica", |store| {
+                            assert!(state::leave(store).unwrap().is_none())
+                        });
+                    } else {
+                        run(&pair, &package, &all(), false);
+                    }
+                    assert_eq!(row_paths(&pair).len(), 1, "{to} {point} {leaves}");
+                    let own = presets(&pair).into_iter().find(|p| p.0 == "own");
+                    assert_eq!(own.unwrap().2, [id], "{to} {point} {leaves}");
+                }
+            }
+        }
     }
 
     #[test]

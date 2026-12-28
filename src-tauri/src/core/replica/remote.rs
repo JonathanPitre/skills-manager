@@ -1,0 +1,422 @@
+//! The source's side of a sync over SSH: its list of replicas, and the two
+//! commands it runs on one. Everything the replica decides, it decides itself.
+
+use std::fs;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::apply::ApplyReport;
+use super::package::{pack_for, PROTOCOL};
+use super::plan::{ItemStep, ReplaceChoice};
+use super::state::ReplicaStatus;
+use crate::core::skill_store::SkillStore;
+use crate::core::sync_metadata::with_repo_lock;
+use crate::core::{central_repo, host_process};
+
+/// In the database, so it stays out of Git.
+const SETTING: &str = "replicas";
+/// Where the CLI is looked for: on the PATH, where the README installs it, and
+/// where the app puts its own copy. `cmd.exe` does not know `~`.
+const PLACES: [&str; 4] = [
+    "skills-manager-cli",
+    "~/.local/bin/skills-manager-cli",
+    "~/.skills-manager/bin/skills-manager-cli",
+    r#""%USERPROFILE%\.skills-manager\bin\skills-manager-cli""#,
+];
+const INSTALL: &str = "https://github.com/xingkongliang/skills-manager#cli";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Replica {
+    pub name: String,
+    /// What `ssh` gets: `user@host`, or a name from its configuration.
+    pub target: String,
+    /// How that machine's shell starts the CLI.
+    pub cli: String,
+    pub last_synced_at: Option<i64>,
+    pub last_error: Option<String>,
+    /// Skills and presets left alone at the last sync, which can be replaced.
+    pub differing: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct SyncReport {
+    pub name: String,
+    pub skipped_links: Vec<String>, // "<skill path>/<link>"
+    /// The sync was done, but the list of replicas does not tell.
+    pub warning: Option<String>,
+    #[serde(flatten)]
+    pub report: ApplyReport,
+}
+
+pub fn list(store: &SkillStore) -> Result<Vec<Replica>> {
+    match store.get_setting(SETTING)? {
+        Some(body) => serde_json::from_str(&body).context("cannot read the list of replicas"),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn update<T>(store: &SkillStore, f: impl FnOnce(&mut Vec<Replica>) -> Result<T>) -> Result<T> {
+    with_repo_lock("update replicas", || {
+        let mut replicas = list(store)?;
+        let done = f(&mut replicas)?;
+        store.set_setting(SETTING, &serde_json::to_string(&replicas)?)?;
+        Ok(done)
+    })
+}
+
+/// Checks the connection and adds the replica. The report is a preview:
+/// nothing is synced yet.
+pub fn add(
+    store: &SkillStore,
+    target: &str,
+    name: Option<&str>,
+    cli: Option<&str>,
+) -> Result<SyncReport> {
+    check_word("address", target)?;
+    let host = target.trim_start_matches("ssh://");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let name = name.unwrap_or(host).trim();
+    ensure!(!name.is_empty(), "the name is empty");
+    let free = |replicas: &[Replica]| {
+        let taken = replicas
+            .iter()
+            .find(|r| r.name == name || r.target == target);
+        match taken {
+            Some(other) => bail!("{} is already added, as '{}'", other.target, other.name),
+            None => Ok(()),
+        }
+    };
+    free(&list(store)?)?;
+
+    let mut replica = Replica {
+        name: name.to_string(),
+        target: target.to_string(),
+        cli: String::new(),
+        last_synced_at: None,
+        last_error: None,
+        differing: Vec::new(),
+    };
+    connect(target)?;
+    let status = match cli {
+        Some(cli) => {
+            check_command(cli)?;
+            replica.cli = cli.to_string();
+            ask_status(&replica)?
+        }
+        None => find_cli(&mut replica)?,
+    };
+    let preview = send(store, &replica, &status, ReplaceChoice::default(), true)?;
+    update(store, |replicas| {
+        free(replicas)?;
+        replicas.push(replica);
+        Ok(())
+    })?;
+    Ok(preview)
+}
+
+/// Stops syncing. The other machine is not told, and keeps its skills.
+pub fn remove(store: &SkillStore, name: &str) -> Result<Replica> {
+    update(store, |replicas| {
+        let index = replicas.iter().position(|r| r.name == name);
+        Ok(replicas.remove(index.with_context(|| unknown(name))?))
+    })
+}
+
+fn unknown(name: &str) -> String {
+    format!("no replica is called '{name}'; see `replicas list`")
+}
+
+pub fn sync(
+    store: &SkillStore,
+    name: &str,
+    replace: ReplaceChoice,
+    dry_run: bool,
+) -> Result<SyncReport> {
+    let replica = list(store)?.into_iter().find(|r| r.name == name);
+    let replica = replica.with_context(|| unknown(name))?;
+    let same = |r: &Replica| {
+        (&r.name, &r.target, &r.cli) == (&replica.name, &replica.target, &replica.cli)
+    };
+    let lock; // Until the end: two at once could leave the older package applied last.
+    if !dry_run {
+        lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
+        lock.lock_exclusive()?;
+        // That can take long, and the choice to replace is for one machine.
+        ensure!(
+            list(store)?.iter().any(same),
+            "'{name}' was removed or changed while this sync waited"
+        );
+    }
+    let mut done =
+        ask_status(&replica).and_then(|status| send(store, &replica, &status, replace, dry_run));
+    if !dry_run {
+        let noted = update(store, |replicas| {
+            // It may have been removed meanwhile.
+            if let Some(replica) = replicas.iter_mut().find(|r| same(r)) {
+                replica.note(&done);
+            }
+            Ok(())
+        });
+        if let (Err(err), Ok(done)) = (noted, &mut done) {
+            done.warning = Some(format!("cannot note this sync: {err:#}"));
+        }
+    }
+    done
+}
+
+impl Replica {
+    fn note(&mut self, done: &Result<SyncReport>) {
+        let report = match done {
+            Ok(done) => &done.report,
+            Err(err) => {
+                self.last_error = Some(format!("{err:#}"));
+                return;
+            }
+        };
+        let failed = report.failed.iter();
+        let failed: Vec<_> = failed
+            .map(|f| format!("{}: {}", f.name, f.message))
+            .collect();
+        self.last_error = (!failed.is_empty()).then(|| failed.join("; "));
+        self.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
+        let items = report.plan.skills.iter().chain(&report.plan.presets);
+        self.differing = items
+            .filter(|step| step.replaceable())
+            .map(|step: &ItemStep| step.name.clone())
+            .collect();
+    }
+}
+
+fn ask_status(replica: &Replica) -> Result<ReplicaStatus> {
+    /// Another protocol can have another status.
+    #[derive(Deserialize)]
+    struct AnyStatus {
+        protocol: u32,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, serde_json::Value>,
+    }
+    let AnyStatus { protocol, mut rest } = run(replica, "replica status --files", None)?;
+    ensure!(
+        protocol == PROTOCOL,
+        "Skills Manager on {} uses sync protocol {protocol}, but this one uses {PROTOCOL}; \
+         install the same version on both",
+        replica.target
+    );
+    rest.insert("protocol".into(), protocol.into());
+    serde_json::from_value(rest.into()).context("cannot read the replica's status")
+}
+
+fn find_cli(replica: &mut Replica) -> Result<ReplicaStatus> {
+    let mut failed = Vec::new();
+    for place in PLACES {
+        replica.cli = place.to_string();
+        match ask_status(replica) {
+            Ok(status) => return Ok(status),
+            Err(err) => failed.push(err),
+        }
+    }
+    // An old CLI says more than the places that have none.
+    let telling = failed.iter().position(|err| !err.is::<NoAnswer>());
+    Err(failed.swap_remove(telling.unwrap_or(0)))
+}
+
+fn send(
+    store: &SkillStore,
+    replica: &Replica,
+    status: &ReplicaStatus,
+    replace: ReplaceChoice,
+    dry_run: bool,
+) -> Result<SyncReport> {
+    let folder = tempfile::tempdir()?;
+    let package = folder.path().join("package.zip");
+    let held = status.files.clone().unwrap_or_default();
+    let packed = pack_for(store, &package, &held, replace, dry_run)?;
+    let command = match dry_run {
+        true => "replica apply - --dry-run",
+        false => "replica apply -",
+    };
+    Ok(SyncReport {
+        name: replica.name.clone(),
+        skipped_links: packed.skipped_links,
+        warning: None,
+        report: run(replica, command, Some(&package))?,
+    })
+}
+
+/// The machine answered, but not as the CLI does.
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// Runs the CLI there and reads its answer. Every argument is a fixed word:
+/// each system's shell quotes in its own way.
+fn run<T: DeserializeOwned>(replica: &Replica, args: &str, stdin: Option<&Path>) -> Result<T> {
+    let command = format!("{} --json {args}", replica.cli);
+    let out = ssh(&replica.target, &command, stdin)?;
+    let unsure = match args {
+        "replica apply -" => ". It may have finished; sync again",
+        _ => "",
+    };
+    if refused(&out) {
+        ensure!(
+            stdin.is_none(),
+            "lost the connection to {}: {}{unsure}",
+            replica.target,
+            reason(&out)
+        );
+        bail!(unreachable(&replica.target, &out));
+    }
+    // A sync with failed items has a report too.
+    if let Some(answer) = last_json(&out.stdout) {
+        return Ok(answer);
+    }
+
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: String,
+        message: String,
+    }
+    match last_json::<Refusal>(&out.stderr) {
+        // It does not know the command, or not all of it.
+        Some(refusal) if refusal.code == "INVALID_ARGUMENT" => bail!(
+            "Skills Manager on {} is too old to sync; update it: {INSTALL}",
+            replica.target
+        ),
+        Some(refusal) => bail!("{}: {}", replica.target, refusal.message),
+        // The status came first, so the CLI does run there.
+        None if stdin.is_some() => bail!(
+            "Skills Manager on {} stopped: {}{unsure}",
+            replica.target,
+            reason(&out)
+        ),
+        None => bail!(NoAnswer(format!(
+            "`{}` does not run on {} ({}); install it there: {INSTALL}, or give its place with --cli",
+            replica.cli,
+            replica.target,
+            reason(&out)
+        ))),
+    }
+}
+
+/// A login script can print too, even on the same line.
+fn last_json<T: DeserializeOwned>(output: &[u8]) -> Option<T> {
+    let output = String::from_utf8_lossy(output);
+    let mut lines = output.lines().rev();
+    lines.find_map(|line| {
+        let mut starts = line.match_indices('{');
+        starts.find_map(|(at, _)| serde_json::from_str(&line[at..]).ok())
+    })
+}
+
+fn refused(out: &Output) -> bool {
+    out.status.code() == Some(255)
+}
+
+fn reason(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match stderr.trim().trim_end_matches('.') {
+        "" => out.status.to_string(),
+        text => text.to_string(),
+    }
+}
+
+fn unreachable(target: &str, out: &Output) -> String {
+    format!("cannot connect to {target}: {}", reason(out))
+}
+
+/// Checks that `ssh` gets in without a question. In a terminal it may first ask
+/// its own, about the other machine's fingerprint or the key's passphrase.
+fn connect(target: &str) -> Result<()> {
+    let mut out = ssh(target, "exit", None)?;
+    if refused(&out) && std::io::stdin().is_terminal() {
+        let options = [
+            "PasswordAuthentication=no",
+            "KbdInteractiveAuthentication=no",
+        ];
+        let asked = ssh_command(&options)
+            .args([target, "exit"])
+            .stdout(Stdio::null())
+            .status()
+            .context("cannot start ssh")?;
+        if asked.code() != Some(255) {
+            out = ssh(target, "exit", None)?;
+        }
+    }
+    ensure!(
+        !refused(&out),
+        "{}. `ssh {target}` must work without a password, and once in a terminal so that \
+         it knows the machine. To send your key: `ssh-copy-id {target}`. If it has a \
+         passphrase, `ssh-add` it",
+        unreachable(target, &out)
+    );
+    Ok(())
+}
+
+/// Runs `command` in that machine's shell. Never asks anything.
+fn ssh(target: &str, command: &str, stdin: Option<&Path>) -> Result<Output> {
+    let mut cmd = ssh_command(&["BatchMode=yes"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd.args([target, command]);
+    cmd.stdin(match stdin {
+        Some(path) => fs::File::open(path)?.into(),
+        None => Stdio::null(),
+    });
+    cmd.output().context("cannot start ssh; is it installed?")
+}
+
+fn ssh_command(options: &[&str]) -> Command {
+    let mut cmd = Command::new("ssh");
+    host_process::use_host_libraries(&mut cmd);
+    cmd.arg("-T");
+    let always = [
+        "ConnectTimeout=10",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=4",
+        "RemoteCommand=none",
+        // A shared connection can be dead, and these limits do not apply to it.
+        "ControlPath=none",
+        // The user's port forwards can be taken by another session.
+        "ClearAllForwardings=yes",
+    ];
+    for option in always.iter().chain(options) {
+        cmd.args(["-o", option]);
+    }
+    cmd
+}
+
+/// `ssh` would take a leading `-` for an option.
+fn check_word(what: &str, word: &str) -> Result<()> {
+    ensure!(
+        !word.is_empty()
+            && !word.starts_with('-')
+            && !word.contains(|c: char| c.is_whitespace() || c.is_control()),
+        "not an SSH {what}: {word:?}"
+    );
+    Ok(())
+}
+
+/// The command is for the other machine's shell, so it may have quotes.
+fn check_command(cli: &str) -> Result<()> {
+    ensure!(
+        !cli.trim().is_empty() && !cli.starts_with('-') && !cli.contains(char::is_control),
+        "not a command: {cli:?}"
+    );
+    Ok(())
+}

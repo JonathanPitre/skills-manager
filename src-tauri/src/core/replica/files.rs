@@ -160,16 +160,21 @@ pub fn scan(skill: &Path, rules: &IgnoreRules) -> Result<Scan> {
     Ok(scan)
 }
 
-/// An unknown execute bit (Windows) matches either value.
+impl FileEntry {
+    /// An unknown execute bit (Windows) matches either value.
+    pub fn same(&self, other: &FileEntry) -> bool {
+        self.sha256 == other.sha256
+            && (self.executable.is_none()
+                || other.executable.is_none()
+                || self.executable == other.executable)
+    }
+}
+
 pub fn same_files(a: &FileMap, b: &FileMap) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b).all(|((path_a, a), (path_b, b))| {
-            path_a == path_b
-                && a.sha256 == b.sha256
-                && (a.executable.is_none()
-                    || b.executable.is_none()
-                    || a.executable == b.executable)
-        })
+        && a.iter()
+            .zip(b)
+            .all(|((path_a, a), (path_b, b))| path_a == path_b && a.same(b))
 }
 
 fn canonical_dir(skill: &Path) -> Result<std::path::PathBuf> {
