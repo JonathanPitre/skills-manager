@@ -81,6 +81,7 @@
 - **文档预览** — 直接在应用内查看 `SKILL.md` / `README.md`。
 - **自定义工具** — 添加自定义 Agent/工具并指定 Skills 目录，也可覆盖内置工具的默认路径。
 - **备份与多设备同步** — 一次 GitHub 登录（或任意 Git 远端）接入私有备份仓库，之后自动备份、多台设备自动保持一致。合并以技能为单位——一台改名、另一台改内容会自动组合；真冲突不阻塞不覆盖，本机版本保留待你三选一处理。快照版本随时可恢复。
+- **设备** — 通过 SSH 或 Tailscale 让 VPS 或另一台电脑的技能库与本机保持一致，无需 Git 仓库。首次同步后，只要应用处于打开状态，每次更改约 10 秒后会自动发送。对方内容不同的技能会保留，直到你选择替换，并且替换前会先保存对方的版本。
 - **活动日志 & 导出日志** — 应用会记录本地的安装/移除/更新/同步操作。在 **设置 → 导出日志** 可把最近日志和活动记录打包成压缩文件，方便提交 Issue 时附上。
 - **灵活的应用设置** — 在一个页面里配置仓库路径、同步模式、主题、字号、语言、托盘行为、代理、Git 远程、更新检查，以及 Agent 在全应用中的显示顺序。
 - **应用内更新** — 有新版本时应用会主动提醒，并在 macOS 和 Windows 上直接完成安装。不会自行下载或安装：检查只负责告知，安装和重启各需一次点击。
@@ -229,6 +230,7 @@ npm run cli -- skills adopt ~/.claude/skills --dry-run
 - `skills`：管理中央库、标签，以及 skill 在各 Agent 中的真实部署
 - `presets`：创建、修改、删除、整理、部署或撤下 Preset
 - `git`：操作 git 管理的 `skills/` 仓库（`clone`、`pull`、`push`、`commit`、`versions`、`restore`）
+- `replicas` / `replica`：通过 SSH 让其他机器的技能库与本机保持一致（应用的**设备**页面功能相同）：`replicas add me@vps` 显示预览，然后运行 `replicas sync vps`。另一台机器需要安装此 CLI，并且 `ssh me@vps` 必须无需密码即可登录。没有 SSH 时，在本机运行 `replicas pack`，在另一台机器上运行 `replica apply`。在该机器上运行 `replica leave` 之前，Git 同步会保持暂停。如需通过 SSH 连接 Windows 机器，请参阅 [Windows SSH 设置（英文）](docs/windows-ssh-setup.md)
 
 额外参数：
 - `--skills-root <path>`：直接针对某个已 clone / 已导出的 skills repo 操作，而不是本机 app 默认目录。manager 的状态（DB、scenarios、cache、logs）会落在 `~/.skills-manager/external/<name>-<hash>/`，按 skills root 的规范化路径分目录隔离，外部仓库本身保持干净。

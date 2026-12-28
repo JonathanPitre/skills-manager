@@ -931,3 +931,85 @@ export const updateGlobalLocalSkillFromCenter = (agent: string, skillRelativePat
 
 export const deleteGlobalLocalSkill = (agent: string, skillRelativePath: string) =>
   invoke<void>("delete_global_local_skill", { agent, skillRelativePath });
+
+// ── Machines ──
+
+/** A machine that gets this library. */
+export interface Replica {
+  name: string;
+  target: string;
+  last_synced_at: number | null;
+  last_error: string | null;
+  /** Skills and presets left alone at the last sync, which can be replaced. */
+  differing: string[];
+  /** What else that sync left out: `<skill>`, or `<skill> (<agent>)`. */
+  left_out: string[];
+  syncing: boolean;
+}
+
+export type SyncAction =
+  | "add" | "update" | "adopt" | "unchanged" | "conflict" | "replace" | "delete" | "unsupported";
+
+export interface SyncStep {
+  name: string;
+  action: SyncAction;
+}
+
+export interface SyncReport {
+  name: string;
+  target: string;
+  differing: string[];
+  left_out: string[];
+  /** `<skill path>/<link>` */
+  skipped_links: string[];
+  warning: string | null;
+  /** Whether Git sync is already paused there. */
+  git_paused: boolean;
+  skills: SyncStep[];
+  presets: SyncStep[];
+  agents: { agent: string; action: "deploy" | "remove" | "unavailable" | "blocked" }[];
+}
+
+export type AddReplicaAnswer =
+  | { state: "unknown_host"; fingerprint: string }
+  | { state: "added"; preview: SyncReport };
+
+/** What this library is itself a copy of, if anything. */
+export interface ReplicaStatus {
+  source: { id: string; name: string } | null;
+  last_applied_at: number | null;
+  saved_copies: string | null;
+}
+
+export interface TailscaleMachine {
+  name: string;
+  address: string;
+  os: "linux" | "windows" | "macOS";
+  online: boolean;
+}
+
+export const listReplicas = () => invoke<Replica[]>("list_replicas");
+
+/** `trusted` is the fingerprint the user confirmed. */
+export const addReplica = (target: string, name?: string, trusted?: string) =>
+  invoke<AddReplicaAnswer>("add_replica", { target, name, trusted });
+
+/** The target too, as another machine may have taken the name since. */
+type Machine = Pick<Replica, "name" | "target">;
+
+export const syncReplica = ({ name, target }: Machine, replace: string[], dryRun: boolean) =>
+  invoke<SyncReport>("sync_replica", { name, target, replace, dryRun });
+
+export const removeReplica = ({ name, target }: Machine) => invoke<void>("remove_replica", { name, target });
+
+export const getReplicaStatus = () => invoke<ReplicaStatus>("get_replica_status");
+
+/** `source` is the id of the one shown. Returns what could not be finished. */
+export const leaveSource = (source?: string) => invoke<string | null>("leave_source", { source });
+
+export const openSavedCopies = () => invoke<void>("open_saved_copies");
+
+export const listTailscaleMachines = () => invoke<TailscaleMachine[]>("list_tailscale_machines");
+
+/** `address` with the user name SSH would use. */
+export const getSshAddress = (address: string) => invoke<string>("get_ssh_address", { address });

@@ -7,6 +7,12 @@ use app_lib::commands::{
     git_backup as git_cmd, new_repo_skills, presets as preset_cmd, projects as project_cmd, skills as cmd,
     tools as tool_cmd,
 };
+use app_lib::core::replica::{
+    apply::{self as replica_apply, Failure},
+    package as replica_package,
+    plan::ReplaceChoice,
+    remote as replica_remote, state as replica_state,
+};
 use app_lib::core::{
     app_state, audit_log::AuditDraft, central_repo, error::AppError, git_backup, git_fetcher,
     installer, merge, path_guard, repo_lock::RepoLock, scanner, scenario_service, skill_metadata,
@@ -78,6 +84,151 @@ enum Commands {
     /// --skills-root. When the project's folder is gone (`path_exists: false`)
     /// `deploy`, `undeploy` and `import` are refused; `remove` still works.
     Projects(ProjectsArgs),
+    /// Copy this library to other machines
+    Replicas(ReplicasArgs),
+    /// Make this library a copy of another machine's (its source)
+    Replica(ReplicaArgs),
+}
+
+#[derive(Args, Debug)]
+struct ReplicasArgs {
+    #[command(subcommand)]
+    command: ReplicasCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ReplicasCommand {
+    /// Write the whole library to a package file for `replica apply`
+    ///
+    /// Result: `path`, `skills` and `presets` (counts), `skipped_links` (links
+    /// that were not packed). Files a skill's .gitignore excludes stay here.
+    /// An existing file at OUT is overwritten.
+    /// Refused on a replica and for an empty library.
+    Pack { out: PathBuf },
+    /// Add a machine reached over SSH, and preview its first sync
+    ///
+    /// TARGET is what `ssh` takes, such as `me@vps`. SSH must get in without a
+    /// password, and Skills Manager's CLI must be installed there. Nothing is
+    /// synced yet: run `replicas sync NAME` next.
+    ///
+    /// Result: as `replicas sync --dry-run`.
+    Add {
+        target: String,
+        /// What to call it here. Default: the host in TARGET
+        #[arg(long)]
+        name: Option<String>,
+        /// The command that starts the CLI there. Default: the usual places
+        #[arg(long)]
+        cli: Option<String>,
+    },
+    /// List the replicas. Read-only, connects to none
+    ///
+    /// Result: an array of `name`, `target`, `cli`, `last_synced_at` (Unix ms,
+    /// null before the first sync), `last_error` (null if the last sync went
+    /// well), `differing` (names left alone there, which --replace overwrites),
+    /// `left_out` (what else was not synced: `skill`, or `skill (agent)`),
+    /// `sent` (a hash of the library that machine has), `tried_at` (Unix ms) and
+    /// `failures` (failed syncs in a row).
+    List,
+    /// Make a replica the same as this library
+    ///
+    /// Sends only the skills that differ. Result: `name`, `target`,
+    /// `skipped_links`, `differing` and `left_out` (as in `replicas list`), `warning` (null, or
+    /// why `replicas list` does not show this sync), and the fields of
+    /// `replica apply` there. If `failed` is not empty the exit code is 1, and
+    /// the other items stay applied.
+    Sync {
+        name: String,
+        /// Report what would happen and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// As for `replica apply`. The user's decision: ask first
+        #[arg(long, value_name = "NAME")]
+        replace: Vec<String>,
+        /// As for `replica apply`. The user's decision: ask first
+        #[arg(long, conflicts_with = "replace")]
+        replace_all: bool,
+    },
+    /// Stop syncing a replica. Nothing changes on that machine
+    ///
+    /// To resume Git sync there, run `replica leave` on it.
+    Remove { name: String },
+}
+
+#[derive(Args, Debug)]
+struct ReplicaArgs {
+    #[command(subcommand)]
+    command: ReplicaCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ReplicaCommand {
+    /// Apply a package from `replicas pack`. Preview with --dry-run first
+    ///
+    /// The first apply makes this library a replica of the package's source.
+    /// Refused for another source's package, on the source itself, for a
+    /// damaged package, and for a --replace name that matches nothing in the
+    /// package: exit 1, nothing changed apart from finishing a stopped apply.
+    ///
+    /// Result: `dry_run`, `source`, `skills`, `presets`, `agents`, `saved_to`,
+    /// `git_paused` (true while Git sync and `git pull` are off), `failed`
+    /// (`name`, `message`). If `failed` is not empty the report is still printed, the
+    /// other items stay applied, and the exit code is 1.
+    ///
+    /// `action` of a skill or preset: add, update (its files, or only its name,
+    /// tags, source or members), replace, delete (the source
+    /// no longer has it), adopt (already here, now synced), unchanged, conflict
+    /// (left alone, see `reason`), unsupported (this system cannot store it).
+    ///
+    /// `agents` lists only what differs. `action`: deploy, remove, unavailable
+    /// (agent missing or disabled here), blocked (the folder is left alone; one
+    /// that cannot be read has a `reason`, and the other agents go on).
+    /// `remove` drops only the record when the item there is not ours, or
+    /// another record still uses it.
+    /// `source_id` is that of the skill step it belongs to, `local_id` the
+    /// skill concerned: that one, or a local skill that gives way to it.
+    ///
+    /// `save_copy`: what is there is saved before it is touched, under
+    /// `saved_to` (null when nothing was saved). Saved copies are never deleted.
+    Apply {
+        /// The package, or `-` to read it from stdin
+        package: PathBuf,
+        /// Report what would happen and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite a conflict whose `reason` is "a different skill (or
+        /// preset) is already there", saving a copy first. NAME is a skill's
+        /// name or path, or a preset's name; a skill and a preset that share it
+        /// are both replaced. Other conflicts stay. Repeatable. The user's
+        /// decision: ask first
+        #[arg(long, value_name = "NAME")]
+        replace: Vec<String>,
+        /// --replace for every conflict it can overwrite; the others stay.
+        /// The user's decision: ask first
+        #[arg(long, conflicts_with = "replace")]
+        replace_all: bool,
+    },
+    /// Whether this library is a replica, and of what. Read-only
+    ///
+    /// Result: `protocol`, `source` (null if not a replica), `last_applied_at`
+    /// (Unix ms of the last apply that changed something), `skills` (number
+    /// synced), `edited` (names of synced skills changed here), `saved_copies`
+    /// (their folder, or null), `git_paused` (true while Git sync and `git
+    /// pull` are off).
+    Status {
+        /// Add `files`: each library skill's files and their hashes, by path
+        #[arg(long)]
+        files: bool,
+    },
+    /// Stop being a replica and allow Git sync again
+    ///
+    /// Skills, presets, agent folders and saved copies stay, after finishing
+    /// what a stopped apply left. Remove this machine on the source too, or its
+    /// next sync, which can be automatic, makes this a replica again. Refused
+    /// if this is not a replica. Result: `left`, `git_paused`, `failed`. A
+    /// `failed` entry (exit 1) is an agent folder that could not be put back: its message says
+    /// where it was saved. The library has left all the same.
+    Leave,
 }
 
 #[derive(Args, Debug)]
@@ -1167,6 +1318,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
+        Commands::Replicas(args) => run_replicas(args, &store, cli.json),
+        Commands::Replica(args) => run_replica(args, &store, cli.json),
     }
 }
 
@@ -4498,6 +4651,99 @@ fn run_git(
     Ok(())
 }
 
+// ── replica ───────────────────────────────────────────────────────────────
+
+fn run_replicas(args: ReplicasArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    match args.command {
+        ReplicasCommand::Pack { out } => print_json(&replica_package::pack(store, &out)?, json),
+        ReplicasCommand::Add { target, name, cli } => {
+            let report = {
+                let ask = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                replica_remote::add(store, &target, name.as_deref(), cli.as_deref(), ask)?
+            };
+            print_json(&report, json);
+        }
+        ReplicasCommand::List => print_json(&replica_remote::list(store)?, json),
+        ReplicasCommand::Sync {
+            name,
+            dry_run,
+            replace,
+            replace_all,
+        } => {
+            let choice = ReplaceChoice {
+                all: replace_all,
+                names: replace,
+            };
+            let report = replica_remote::sync(store, &name, None, choice, dry_run)?;
+            print_json(&report, json);
+            check_failed(&report.report.failed)?;
+        }
+        ReplicasCommand::Remove { name } => {
+            print_json(&replica_remote::remove(store, &name, None)?, json);
+        }
+    }
+    Ok(())
+}
+
+fn check_failed(failed: &[Failure]) -> anyhow::Result<()> {
+    if !failed.is_empty() {
+        bail!(
+            "{} item(s) failed; the report's `failed` says why, and the rest were applied",
+            failed.len()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct LeaveReport {
+    left: bool,
+    git_paused: bool,
+    failed: Vec<Failure>,
+}
+
+fn run_replica(args: ReplicaArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    match args.command {
+        ReplicaCommand::Apply {
+            package,
+            dry_run,
+            replace,
+            replace_all,
+        } => {
+            let choice = ReplaceChoice {
+                all: replace_all,
+                names: replace,
+            };
+            let mut stdin = tempfile::NamedTempFile::new()?;
+            let package = if package == Path::new("-") {
+                std::io::copy(&mut std::io::stdin().lock(), &mut stdin)?;
+                stdin.path()
+            } else {
+                &package
+            };
+            let report = replica_apply::apply(store, package, &choice, dry_run)?;
+            print_json(&report, json);
+            check_failed(&report.failed)?;
+        }
+        ReplicaCommand::Status { files } => {
+            print_json(&replica_state::status(store, files)?, json);
+        }
+        ReplicaCommand::Leave => {
+            let failed: Vec<Failure> = replica_state::leave(store, None)?.into_iter().collect();
+            let report = LeaveReport {
+                left: true,
+                git_paused: replica_state::is_replica(),
+                failed,
+            };
+            print_json(&report, json);
+            if let Some(failure) = report.failed.first() {
+                bail!("this library has left its source, but {}", failure.message);
+            }
+        }
+    }
+    Ok(())
+}
+
 // ── helpers ───────────────────────────────────────────────────────────────
 
 /// A restore leaves the agents' folders alone; say how to deploy. On stderr
@@ -6708,6 +6954,44 @@ mod project_tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("skills-manager-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn replica_commands_parse() {
+        for line in [
+            "replicas pack package.zip",
+            "replicas add me@vps --name vps --cli /opt/skills-manager-cli",
+            "replicas list",
+            "replicas sync vps --dry-run",
+            "replicas sync vps --replace code-review",
+            "replicas remove vps",
+            "replica apply - --dry-run",
+            "replica status --files",
+            "replica apply package.zip --dry-run",
+            "replica apply package.zip --replace code-review --replace preset",
+            "replica apply package.zip --replace-all",
+            "replica status",
+            "replica leave",
+        ] {
+            let args: Vec<_> = line.split(' ').collect();
+            assert!(parse(&args).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn replace_and_replace_all_are_exclusive() {
+        let err = parse(&[
+            "replica",
+            "apply",
+            "p.zip",
+            "--replace",
+            "a",
+            "--replace-all",
+        ]);
+        assert_eq!(
+            err.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]

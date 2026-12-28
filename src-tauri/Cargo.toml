@@ -35,6 +35,8 @@ uuid = { version = "1", features = ["v4", "v7"] }
 sha2 = "0.10"
 dirs = "5.0"
 walkdir = "2.5"
+# `.gitignore` matching for replica packages.
+ignore = "0.4"
 fs2 = "0.4"
 unicode-normalization = "0.1"
 caseless = "0.2"
@@ -43,12 +45,12 @@ anyhow = "1.0"
 chrono = "0.4"
 gethostname = "1"
 serde_yaml = "0.9"
-git2 = { version = "0.19", features = ["vendored-openssl"] }
+git2 = { version = "0.20.4", features = ["vendored-openssl"] }
 tokio = { version = "1", features = ["full"] }
 regex = "1"
 hex = "0.4"
 urlencoding = "2"
-zip = "2"
+zip = "9.0.5"
 tempfile = "3.26.0"
 semver = "1"
 aes-gcm = "0.10"
