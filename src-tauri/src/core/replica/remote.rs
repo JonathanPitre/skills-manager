@@ -171,20 +171,19 @@ pub fn sync(
     let mut replicas = list(store)?;
     let index = find(&replicas, name, target)?;
     let replica = replicas.swap_remove(index);
+    // One that was added again waits for its own first sync.
+    let first = replica.last_synced_at.is_none();
     let same = |r: &Replica| {
         (&r.name, &r.target, &r.cli) == (&replica.name, &replica.target, &replica.cli)
+            && (first || r.last_synced_at.is_some())
     };
     let lock; // Until the end: two at once could leave the older package applied last.
     if !dry_run {
         lock = fs::File::create(central_repo::base_dir().join(".replica-sync.lock"))?;
         lock.lock_exclusive()?;
-        // That can take long, and the choice to replace is for one machine. One
-        // that was added again waits for its own first sync.
-        let first = replica.last_synced_at.is_none();
+        // That can take long, and the choice to replace is for one machine.
         ensure!(
-            list(store)?
-                .iter()
-                .any(|r| same(r) && (first || r.last_synced_at.is_some())),
+            list(store)?.iter().any(same),
             "'{name}' was removed or changed while this sync waited"
         );
     }
