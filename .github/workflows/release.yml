@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-plus.*' # built by plus-build.yml
   workflow_dispatch:
 
 permissions:

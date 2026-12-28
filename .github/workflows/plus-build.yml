@@ -1,8 +1,8 @@
-name: Combined build
+name: Plus build
 
 on:
   push:
-    branches: [combined]
+    tags: ['v*-plus.*']
 
 permissions:
   contents: read
