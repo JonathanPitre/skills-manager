@@ -5,6 +5,7 @@ pub mod new_repo_skills;
 pub mod projects;
 pub mod scan;
 pub mod presets;
+pub mod replicas;
 pub mod settings;
 pub mod skills;
 pub mod sync;

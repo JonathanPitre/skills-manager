@@ -5,6 +5,7 @@ import {
   Search,
   Layers,
   Download,
+  Monitor,
   Settings as SettingsIcon,
   FolderOpen,
   Folder,
@@ -195,6 +196,13 @@ export function CommandPalette({ open, onOpenChange }: Props) {
         label: t("commandPalette.scanImport"),
         icon: <FolderOpen className="h-3.5 w-3.5" />,
         run: () => navigate("/install?tab=local"),
+      },
+      {
+        id: "action:machines",
+        kind: "action",
+        label: t("sidebar.machines"),
+        icon: <Monitor className="h-3.5 w-3.5" />,
+        run: () => navigate("/machines"),
       },
       {
         id: "action:backup",

@@ -4651,7 +4651,10 @@ fn run_replicas(args: ReplicasArgs, store: &SkillStore, json: bool) -> anyhow::R
     match args.command {
         ReplicasCommand::Pack { out } => print_json(&replica_package::pack(store, &out)?, json),
         ReplicasCommand::Add { target, name, cli } => {
-            let report = replica_remote::add(store, &target, name.as_deref(), cli.as_deref())?;
+            let report = {
+                let ask = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                replica_remote::add(store, &target, name.as_deref(), cli.as_deref(), ask)?
+            };
             print_json(&report, json);
         }
         ReplicasCommand::List => print_json(&replica_remote::list(store)?, json),

@@ -2,7 +2,7 @@
 //! commands it runs on one. Everything the replica decides, it decides itself.
 
 use std::fs;
-use std::io::IsTerminal;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -48,6 +48,8 @@ pub struct Replica {
 pub struct SyncReport {
     pub name: String,
     pub skipped_links: Vec<String>, // "<skill path>/<link>"
+    /// Skills and presets left alone, which can be replaced.
+    pub differing: Vec<String>,
     /// The sync was done, but the list of replicas does not tell.
     pub warning: Option<String>,
     #[serde(flatten)]
@@ -71,12 +73,13 @@ fn update<T>(store: &SkillStore, f: impl FnOnce(&mut Vec<Replica>) -> Result<T>)
 }
 
 /// Checks the connection and adds the replica. The report is a preview:
-/// nothing is synced yet.
+/// nothing is synced yet. With `ask`, `ssh` may ask its questions in the terminal.
 pub fn add(
     store: &SkillStore,
     target: &str,
     name: Option<&str>,
     cli: Option<&str>,
+    ask: bool,
 ) -> Result<SyncReport> {
     check_word("address", target)?;
     let host = target.trim_start_matches("ssh://");
@@ -102,7 +105,7 @@ pub fn add(
         last_error: None,
         differing: Vec::new(),
     };
-    connect(target)?;
+    connect(target, ask)?;
     let status = match cli {
         Some(cli) => {
             check_command(cli)?;
@@ -172,24 +175,20 @@ pub fn sync(
 
 impl Replica {
     fn note(&mut self, done: &Result<SyncReport>) {
-        let report = match done {
-            Ok(done) => &done.report,
+        let done = match done {
+            Ok(done) => done,
             Err(err) => {
                 self.last_error = Some(format!("{err:#}"));
                 return;
             }
         };
-        let failed = report.failed.iter();
+        let failed = done.report.failed.iter();
         let failed: Vec<_> = failed
             .map(|f| format!("{}: {}", f.name, f.message))
             .collect();
         self.last_error = (!failed.is_empty()).then(|| failed.join("; "));
         self.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
-        let items = report.plan.skills.iter().chain(&report.plan.presets);
-        self.differing = items
-            .filter(|step| step.replaceable())
-            .map(|step: &ItemStep| step.name.clone())
-            .collect();
+        self.differing = done.differing.clone();
     }
 }
 
@@ -241,17 +240,21 @@ fn send(
         true => "replica apply - --dry-run",
         false => "replica apply -",
     };
+    let report: ApplyReport = run(replica, command, Some(&package))?;
+    let items = report.plan.skills.iter().chain(&report.plan.presets);
+    let differing = items.filter(|step| step.replaceable());
     Ok(SyncReport {
         name: replica.name.clone(),
         skipped_links: packed.skipped_links,
+        differing: differing.map(|step: &ItemStep| step.name.clone()).collect(),
         warning: None,
-        report: run(replica, command, Some(&package))?,
+        report,
     })
 }
 
 /// The machine answered, but not as the CLI does.
 #[derive(Debug)]
-struct NoAnswer(String);
+pub struct NoAnswer(String);
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -337,11 +340,11 @@ fn unreachable(target: &str, out: &Output) -> String {
     format!("cannot connect to {target}: {}", reason(out))
 }
 
-/// Checks that `ssh` gets in without a question. In a terminal it may first ask
+/// Checks that `ssh` gets in without a question. With `ask` it may first ask
 /// its own, about the other machine's fingerprint or the key's passphrase.
-fn connect(target: &str) -> Result<()> {
+fn connect(target: &str, ask: bool) -> Result<()> {
     let mut out = ssh(target, "exit", None)?;
-    if refused(&out) && std::io::stdin().is_terminal() {
+    if refused(&out) && ask {
         let options = [
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
@@ -355,30 +358,126 @@ fn connect(target: &str) -> Result<()> {
             out = ssh(target, "exit", None)?;
         }
     }
-    ensure!(
-        !refused(&out),
+    if !refused(&out) {
+        return Ok(());
+    }
+    let message = format!(
         "{}. `ssh {target}` must work without a password, and once in a terminal so that \
          it knows the machine. To send your key: `ssh-copy-id {target}`. If it has a \
          passphrase, `ssh-add` it",
         unreachable(target, &out)
     );
-    Ok(())
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The banner is for a key that changed or was revoked. Never offer that one.
+    if stderr.contains("Host key verification failed") && !stderr.contains("@@@@") {
+        if let Some((fingerprint, _)) = host_key(target)? {
+            bail!(UnknownHost {
+                fingerprint,
+                message
+            });
+        }
+    }
+    bail!(message)
+}
+
+/// `ssh` does not know this machine yet. The user can say that it is the right one.
+#[derive(Debug)]
+pub struct UnknownHost {
+    pub fingerprint: String,
+    message: String,
+}
+
+impl std::fmt::Display for UnknownHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnknownHost {}
+
+/// The fingerprint a machine shows, and its lines for `known_hosts`. Nothing if
+/// it is not this machine that `ssh` does not know, but one on the way to it.
+fn host_key(target: &str) -> Result<Option<(String, String)>> {
+    let folder = tempfile::tempdir()?;
+    let known = folder.path().join("known_hosts");
+    // `ssh` takes a backslash for an escape.
+    let path = known.to_string_lossy().replace('\\', "/");
+    quiet(ssh_command(&[
+        "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new",
+        &format!("UserKnownHostsFile=\"{path}\""),
+        "PreferredAuthentications=none",
+    ]))
+    .args([target, "exit"])
+    .stdin(Stdio::null())
+    .output()?;
+    let lines = fs::read_to_string(&known).unwrap_or_default();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let mut keygen = Command::new("ssh-keygen");
+    host_process::use_host_libraries(&mut keygen);
+    let out = quiet(keygen).arg("-lf").arg(&known).output()?;
+    // "256 SHA256:… host (ED25519)"
+    let shown = String::from_utf8_lossy(&out.stdout);
+    let fingerprint = shown.split_whitespace().nth(1);
+    let fingerprint = fingerprint.context("cannot read the machine's fingerprint")?;
+    Ok(Some((fingerprint.to_string(), lines)))
+}
+
+/// Makes `ssh` know a machine, if it still shows the fingerprint the user saw.
+pub fn trust(target: &str, fingerprint: &str) -> Result<()> {
+    check_word("address", target)?;
+    let shown = host_key(target)?;
+    let (found, lines) = shown.with_context(|| format!("cannot connect to {target}"))?;
+    ensure!(
+        found == fingerprint,
+        "{target} now shows another fingerprint: {found}"
+    );
+    let folder = dirs::home_dir().context("cannot find the home folder")?;
+    let folder = folder.join(".ssh");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(&folder)?;
+    let path = folder.join("known_hosts");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    // The last line there may have no end. An empty line does no harm.
+    write!(file, "\n{lines}").with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The address with the user `ssh` would log in as.
+pub fn with_user(address: &str) -> Result<String> {
+    check_word("address", address)?;
+    let out = quiet(ssh_command(&[])).args(["-G", address]).output()?;
+    let config = String::from_utf8_lossy(&out.stdout);
+    let user = config.lines().find_map(|line| line.strip_prefix("user "));
+    Ok(user.map_or(address.to_string(), |user| format!("{user}@{address}")))
 }
 
 /// Runs `command` in that machine's shell. Never asks anything.
 fn ssh(target: &str, command: &str, stdin: Option<&Path>) -> Result<Output> {
-    let mut cmd = ssh_command(&["BatchMode=yes"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+    let mut cmd = quiet(ssh_command(&["BatchMode=yes"]));
     cmd.args([target, command]);
     cmd.stdin(match stdin {
         Some(path) => fs::File::open(path)?.into(),
         None => Stdio::null(),
     });
     cmd.output().context("cannot start ssh; is it installed?")
+}
+
+/// Without a console window on Windows.
+#[cfg_attr(not(windows), allow(unused_mut))]
+pub(super) fn quiet(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
 }
 
 fn ssh_command(options: &[&str]) -> Command {

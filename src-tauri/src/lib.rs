@@ -1079,6 +1079,16 @@ pub fn run() {
             commands::settings::app_exit,
             commands::settings::restart_app,
             commands::settings::hide_to_tray,
+            // Replicas
+            commands::replicas::list_replicas,
+            commands::replicas::add_replica,
+            commands::replicas::sync_replica,
+            commands::replicas::remove_replica,
+            commands::replicas::get_replica_status,
+            commands::replicas::leave_source,
+            commands::replicas::open_saved_copies,
+            commands::replicas::list_tailscale_machines,
+            commands::replicas::get_ssh_address,
             // Git Backup
             commands::git_backup::git_backup_fetch,
             commands::git_backup::git_backup_status,

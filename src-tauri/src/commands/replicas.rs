@@ -1,0 +1,198 @@
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::core::error::AppError;
+use crate::core::file_manager;
+use crate::core::replica::plan::ReplaceChoice;
+use crate::core::replica::remote::{self, NoAnswer, Replica, SyncReport, UnknownHost};
+use crate::core::replica::state::{self, ReplicaStatus};
+use crate::core::replica::tailscale::{self, Machine};
+use crate::core::skill_store::SkillStore;
+
+/// The names of the machines this app is syncing now.
+static SYNCING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn syncing() -> MutexGuard<'static, BTreeSet<String>> {
+    SYNCING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks a machine as syncing until it is dropped, and tells the window.
+struct Syncing(AppHandle, String);
+
+impl Syncing {
+    fn start(app: AppHandle, name: String) -> Result<Self, AppError> {
+        if !syncing().insert(name.clone()) {
+            return Err(AppError::invalid_input(format!(
+                "{name} is already syncing"
+            )));
+        }
+        let _ = app.emit("replicas-changed", ());
+        Ok(Self(app, name))
+    }
+}
+
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        syncing().remove(&self.1);
+        let _ = self.0.emit("replicas-changed", ());
+    }
+}
+
+/// `not_found` means that the machine answers, but has no Skills Manager.
+fn failed(err: anyhow::Error) -> AppError {
+    let message = format!("{err:#}");
+    match err.is::<NoAnswer>() {
+        true => AppError::not_found(message),
+        false => AppError::internal(message),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReplicaRow {
+    #[serde(flatten)]
+    replica: Replica,
+    syncing: bool,
+}
+
+#[tauri::command]
+pub async fn list_replicas(store: State<'_, Arc<SkillStore>>) -> Result<Vec<ReplicaRow>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let replicas = remote::list(&store).map_err(failed)?;
+        let syncing = syncing();
+        let rows = replicas.into_iter().map(|replica| ReplicaRow {
+            syncing: syncing.contains(&replica.name),
+            replica,
+        });
+        Ok(rows.collect())
+    })
+    .await?
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AddAnswer {
+    /// Nothing was added. Ask the user, and call again with the fingerprint.
+    UnknownHost {
+        fingerprint: String,
+    },
+    Added {
+        preview: Box<SyncReport>,
+    },
+}
+
+#[tauri::command]
+pub async fn add_replica(
+    target: String,
+    name: Option<String>,
+    trusted: Option<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<AddAnswer, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(fingerprint) = &trusted {
+            remote::trust(&target, fingerprint).map_err(failed)?;
+        }
+        match remote::add(&store, &target, name.as_deref(), None, false) {
+            Ok(preview) => Ok(AddAnswer::Added {
+                preview: Box::new(preview),
+            }),
+            // Asking the same again would not help.
+            Err(err) if trusted.is_none() && err.is::<UnknownHost>() => {
+                let UnknownHost { fingerprint, .. } = err.downcast().map_err(failed)?;
+                Ok(AddAnswer::UnknownHost { fingerprint })
+            }
+            Err(err) => Err(failed(err)),
+        }
+    })
+    .await?
+}
+
+/// `replace` has the names of what the replica's own version gives way for.
+#[tauri::command]
+pub async fn sync_replica(
+    name: String,
+    replace: Vec<String>,
+    dry_run: bool,
+    app: AppHandle,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<SyncReport, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _syncing = match dry_run {
+            true => None,
+            false => Some(Syncing::start(app, name.clone())?),
+        };
+        let replace = ReplaceChoice {
+            all: false,
+            names: replace,
+        };
+        remote::sync(&store, &name, replace, dry_run).map_err(failed)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn remove_replica(
+    name: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        remote::remove(&store, &name).map(drop).map_err(failed)
+    })
+    .await?
+}
+
+/// Whether this library is itself a replica, and of what.
+#[tauri::command]
+pub async fn get_replica_status(
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ReplicaStatus, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state::status(&store, false).map_err(failed))
+        .await?
+}
+
+/// Makes this library its own again. Returns what could not be finished.
+#[tauri::command]
+pub async fn leave_source(store: State<'_, Arc<SkillStore>>) -> Result<Option<String>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let lost = state::leave(&store).map_err(failed)?;
+        Ok(lost.map(|lost| format!("{}: {}", lost.name, lost.message)))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn open_saved_copies(store: State<'_, Arc<SkillStore>>) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = state::status(&store, false).map_err(failed)?.saved_copies;
+        let saved = saved.ok_or_else(|| AppError::not_found("there are no saved copies"))?;
+        let status = file_manager::open_dir(&saved)?;
+        match file_manager::exit_is_failure(status.success()) {
+            true => Err(AppError::io(format!(
+                "File manager exited with status: {status}"
+            ))),
+            false => Ok(()),
+        }
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_tailscale_machines() -> Result<Vec<Machine>, AppError> {
+    Ok(tauri::async_runtime::spawn_blocking(tailscale::machines).await?)
+}
+
+/// `address` with the user name `ssh` would use.
+#[tauri::command]
+pub async fn get_ssh_address(address: String) -> Result<String, AppError> {
+    tauri::async_runtime::spawn_blocking(move || remote::with_user(&address).map_err(failed))
+        .await?
+}
